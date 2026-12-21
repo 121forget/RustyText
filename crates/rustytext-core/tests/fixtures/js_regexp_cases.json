@@ -1,0 +1,548 @@
+[
+  {
+    "pattern": "hello",
+    "flags": "",
+    "text": "hello world",
+    "expected": true
+  },
+  {
+    "pattern": "hello",
+    "flags": "",
+    "text": "Hello world",
+    "expected": false
+  },
+  {
+    "pattern": "^hello",
+    "flags": "",
+    "text": "hello world",
+    "expected": true
+  },
+  {
+    "pattern": "^hello",
+    "flags": "",
+    "text": "say hello",
+    "expected": false
+  },
+  {
+    "pattern": "world$",
+    "flags": "",
+    "text": "hello world",
+    "expected": true
+  },
+  {
+    "pattern": "world$",
+    "flags": "",
+    "text": "worlds",
+    "expected": false
+  },
+  {
+    "pattern": "^$",
+    "flags": "",
+    "text": "",
+    "expected": true
+  },
+  {
+    "pattern": "^$",
+    "flags": "m",
+    "text": "a\n\nb",
+    "expected": true
+  },
+  {
+    "pattern": "^b$",
+    "flags": "m",
+    "text": "a\nb\nc",
+    "expected": true
+  },
+  {
+    "pattern": "^b$",
+    "flags": "m",
+    "text": "a\nb",
+    "expected": true
+  },
+  {
+    "pattern": "a$",
+    "flags": "",
+    "text": "a\n",
+    "expected": false
+  },
+  {
+    "pattern": "a$",
+    "flags": "m",
+    "text": "a\nb",
+    "expected": true
+  },
+  {
+    "pattern": "^a",
+    "flags": "m",
+    "text": "b\na",
+    "expected": true
+  },
+  {
+    "pattern": "\\d+",
+    "flags": "",
+    "text": "abc123def",
+    "expected": true
+  },
+  {
+    "pattern": "\\d+",
+    "flags": "",
+    "text": "abc",
+    "expected": false
+  },
+  {
+    "pattern": "[a-z]+",
+    "flags": "",
+    "text": "ABCdef",
+    "expected": true
+  },
+  {
+    "pattern": "[a-z]+",
+    "flags": "i",
+    "text": "ABCdef",
+    "expected": true
+  },
+  {
+    "pattern": "[^0-9]+",
+    "flags": "",
+    "text": "12ab34",
+    "expected": true
+  },
+  {
+    "pattern": "a.c",
+    "flags": "",
+    "text": "abc",
+    "expected": true
+  },
+  {
+    "pattern": "a.c",
+    "flags": "",
+    "text": "a\nc",
+    "expected": false
+  },
+  {
+    "pattern": "a.c",
+    "flags": "s",
+    "text": "a\nc",
+    "expected": true
+  },
+  {
+    "pattern": "a.c",
+    "flags": "m",
+    "text": "a\nc",
+    "expected": false
+  },
+  {
+    "pattern": "a{2,3}",
+    "flags": "",
+    "text": "aaaa",
+    "expected": true
+  },
+  {
+    "pattern": "a+?",
+    "flags": "",
+    "text": "aaaa",
+    "expected": true
+  },
+  {
+    "pattern": "a*",
+    "flags": "",
+    "text": "bbb",
+    "expected": true
+  },
+  {
+    "pattern": "colou?r",
+    "flags": "",
+    "text": "color colour",
+    "expected": true
+  },
+  {
+    "pattern": "(?:ab)+",
+    "flags": "",
+    "text": "ababab",
+    "expected": true
+  },
+  {
+    "pattern": "(cat|dog)",
+    "flags": "",
+    "text": "hotdog",
+    "expected": true
+  },
+  {
+    "pattern": "(?:cat|dog)s?",
+    "flags": "",
+    "text": "dogs",
+    "expected": true
+  },
+  {
+    "pattern": "a",
+    "flags": "y",
+    "text": "a",
+    "expected": true
+  },
+  {
+    "pattern": "a",
+    "flags": "y",
+    "text": "ba",
+    "expected": false
+  },
+  {
+    "pattern": "^a",
+    "flags": "y",
+    "text": "a",
+    "expected": true
+  },
+  {
+    "pattern": "a+",
+    "flags": "y",
+    "text": "aaab",
+    "expected": true
+  },
+  {
+    "pattern": "a+",
+    "flags": "gy",
+    "text": "baaa",
+    "expected": false
+  },
+  {
+    "pattern": "a",
+    "flags": "g",
+    "text": "ba",
+    "expected": true
+  },
+  {
+    "pattern": "a",
+    "flags": "d",
+    "text": "a",
+    "expected": true
+  },
+  {
+    "pattern": "\\u4e2d",
+    "flags": "",
+    "text": "abc中def",
+    "expected": true
+  },
+  {
+    "pattern": "\\u4e2d",
+    "flags": "u",
+    "text": "abc中def",
+    "expected": true
+  },
+  {
+    "pattern": "\\u{1F600}",
+    "flags": "u",
+    "text": "x😀y",
+    "expected": true
+  },
+  {
+    "pattern": "\\p{L}+",
+    "flags": "u",
+    "text": "123中文abc",
+    "expected": true
+  },
+  {
+    "pattern": "\\p{Script=Han}+",
+    "flags": "u",
+    "text": "abc中文",
+    "expected": true
+  },
+  {
+    "pattern": "\\P{L}+",
+    "flags": "u",
+    "text": "abc123",
+    "expected": true
+  },
+  {
+    "pattern": "\\w+",
+    "flags": "",
+    "text": "hello_world-42",
+    "expected": true
+  },
+  {
+    "pattern": "\\W+",
+    "flags": "",
+    "text": "hello world",
+    "expected": true
+  },
+  {
+    "pattern": "\\bworld\\b",
+    "flags": "",
+    "text": "hello world!",
+    "expected": true
+  },
+  {
+    "pattern": "\\bworld\\b",
+    "flags": "",
+    "text": "hello worlds",
+    "expected": false
+  },
+  {
+    "pattern": "\\s+",
+    "flags": "",
+    "text": "a \t\nb",
+    "expected": true
+  },
+  {
+    "pattern": "a\\tb",
+    "flags": "",
+    "text": "a\tb",
+    "expected": true
+  },
+  {
+    "pattern": "a\\tb",
+    "flags": "",
+    "text": "a b",
+    "expected": false
+  },
+  {
+    "pattern": "\\$\\d+\\.\\d{2}",
+    "flags": "",
+    "text": "price $12.50!",
+    "expected": true
+  },
+  {
+    "pattern": "[\\]\\[]+",
+    "flags": "",
+    "text": "a[]]b",
+    "expected": true
+  },
+  {
+    "pattern": "[.]",
+    "flags": "",
+    "text": "a.b",
+    "expected": true
+  },
+  {
+    "pattern": "\\x41",
+    "flags": "",
+    "text": "ABC",
+    "expected": true
+  },
+  {
+    "pattern": "\\cA",
+    "flags": "",
+    "text": "\u0001",
+    "expected": true
+  },
+  {
+    "pattern": "a\\/b",
+    "flags": "",
+    "text": "a/b",
+    "expected": true
+  },
+  {
+    "pattern": "foo(?=bar)",
+    "flags": "",
+    "text": "foobar",
+    "expected": true
+  },
+  {
+    "pattern": "foo(?=bar)",
+    "flags": "",
+    "text": "foobaz",
+    "expected": false
+  },
+  {
+    "pattern": "foo(?!bar)",
+    "flags": "",
+    "text": "foobaz",
+    "expected": true
+  },
+  {
+    "pattern": "foo(?!bar)",
+    "flags": "",
+    "text": "foobar",
+    "expected": false
+  },
+  {
+    "pattern": "(?<=foo)bar",
+    "flags": "",
+    "text": "foobar",
+    "expected": true
+  },
+  {
+    "pattern": "(?<=foo)bar",
+    "flags": "",
+    "text": "bazbar",
+    "expected": false
+  },
+  {
+    "pattern": "(?<!foo)bar",
+    "flags": "",
+    "text": "bazbar",
+    "expected": true
+  },
+  {
+    "pattern": "(?<!foo)bar",
+    "flags": "",
+    "text": "foobar",
+    "expected": false
+  },
+  {
+    "pattern": "(?<=a+)b",
+    "flags": "",
+    "text": "aaab",
+    "expected": true
+  },
+  {
+    "pattern": "(?<=a{2})b",
+    "flags": "",
+    "text": "aab",
+    "expected": true
+  },
+  {
+    "pattern": "(\\w)\\1",
+    "flags": "",
+    "text": "hello",
+    "expected": true
+  },
+  {
+    "pattern": "(\\w)\\1",
+    "flags": "",
+    "text": "abc",
+    "expected": false
+  },
+  {
+    "pattern": "(?<word>\\w+)-\\k<word>",
+    "flags": "",
+    "text": "abc-abc",
+    "expected": true
+  },
+  {
+    "pattern": "(?<word>\\w+)-\\k<word>",
+    "flags": "",
+    "text": "abc-def",
+    "expected": false
+  },
+  {
+    "pattern": "(a)?b\\1",
+    "flags": "",
+    "text": "b",
+    "expected": true
+  },
+  {
+    "pattern": "(a)?b\\1",
+    "flags": "",
+    "text": "aba",
+    "expected": true
+  },
+  {
+    "pattern": "(a|b)+\\1",
+    "flags": "",
+    "text": "aba",
+    "expected": false
+  },
+  {
+    "pattern": "^.*$",
+    "flags": "",
+    "text": "line1\nline2",
+    "expected": false
+  },
+  {
+    "pattern": "^.*$",
+    "flags": "s",
+    "text": "line1\nline2",
+    "expected": true
+  },
+  {
+    "pattern": "^.+$",
+    "flags": "m",
+    "text": "a\nb\nc",
+    "expected": true
+  },
+  {
+    "pattern": "a{1}",
+    "flags": "",
+    "text": "a",
+    "expected": true
+  },
+  {
+    "pattern": "\\{\\}",
+    "flags": "",
+    "text": "{}",
+    "expected": true
+  },
+  {
+    "pattern": "中文",
+    "flags": "",
+    "text": "测试中文文本",
+    "expected": true
+  },
+  {
+    "pattern": "\\p{Han}",
+    "flags": "",
+    "text": "中",
+    "expected": false
+  },
+  {
+    "pattern": "a b",
+    "flags": "",
+    "text": "a b",
+    "expected": true
+  },
+  {
+    "pattern": "a b",
+    "flags": "",
+    "text": "a  b",
+    "expected": false
+  },
+  {
+    "pattern": "[A-Z]{2,}-\\d{3}",
+    "flags": "",
+    "text": "ab-CD-123",
+    "expected": true
+  },
+  {
+    "pattern": "(?:)",
+    "flags": "",
+    "text": "anything",
+    "expected": true
+  },
+  {
+    "pattern": "()",
+    "flags": "",
+    "text": "",
+    "expected": true
+  },
+  {
+    "pattern": "^\\s*$",
+    "flags": "",
+    "text": "   \t",
+    "expected": true
+  },
+  {
+    "pattern": "^\\s*$",
+    "flags": "",
+    "text": "  x ",
+    "expected": false
+  },
+  {
+    "pattern": "a$",
+    "flags": "",
+    "text": "a\r\n",
+    "expected": false
+  },
+  {
+    "pattern": "a$",
+    "flags": "m",
+    "text": "x\na\r\ny",
+    "expected": true
+  },
+  {
+    "pattern": "^b",
+    "flags": "m",
+    "text": "a\r\nb",
+    "expected": true
+  },
+  {
+    "pattern": "a.b",
+    "flags": "s",
+    "text": "a\r\nb",
+    "expected": false
+  },
+  {
+    "pattern": "\\r?\\n",
+    "flags": "",
+    "text": "a\r\nb",
+    "expected": true
+  }
+]

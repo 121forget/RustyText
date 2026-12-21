@@ -1,0 +1,292 @@
+//! Vector icons for toolbar actions.
+//!
+//! Each icon is a monochrome SVG embedded at compile time and identified by a
+//! stable string stored in `Rule.icon`. The same identifiers are used by the
+//! GPUI settings window and the native Win32 toolbar, so a choice made in the
+//! settings view is rendered identically on the toolbar.
+
+/// Icons selectable for a toolbar action button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ActionIcon {
+    Copy,
+    Cut,
+    Paste,
+    OpenUrls,
+    OpenPaths,
+    Text,
+    Case,
+    Words,
+    Reverse,
+    Trim,
+    Escape,
+    Deburr,
+    Ai,
+    Translate,
+    Explain,
+    Summarize,
+    Polish,
+    Script,
+    Search,
+    Recognize,
+    Info,
+    /// Toolbar overflow ("more") trigger; never stored in `Rule.icon` and not
+    /// offered in the icon picker.
+    More,
+}
+
+impl ActionIcon {
+    /// Stable id persisted in `Rule.icon`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Cut => "cut",
+            Self::Paste => "paste",
+            Self::OpenUrls => "open_urls",
+            Self::OpenPaths => "open_paths",
+            Self::Text => "text",
+            Self::Case => "case",
+            Self::Words => "words",
+            Self::Reverse => "reverse",
+            Self::Trim => "trim",
+            Self::Escape => "escape",
+            Self::Deburr => "deburr",
+            Self::Ai => "ai",
+            Self::Translate => "translate",
+            Self::Explain => "explain",
+            Self::Summarize => "summarize",
+            Self::Polish => "polish",
+            Self::Script => "script",
+            Self::Search => "search",
+            Self::Recognize => "recognize",
+            Self::Info => "info",
+            Self::More => "more",
+        }
+    }
+
+    /// Chinese caption shown in the icon picker.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Copy => "复制",
+            Self::Cut => "剪切",
+            Self::Paste => "粘贴",
+            Self::OpenUrls => "打开链接",
+            Self::OpenPaths => "打开路径",
+            Self::Text => "文本",
+            Self::Case => "命名格式",
+            Self::Words => "拆分单词",
+            Self::Reverse => "反转",
+            Self::Trim => "修剪空白",
+            Self::Escape => "转义",
+            Self::Deburr => "变音符",
+            Self::Ai => "AI 对话",
+            Self::Translate => "翻译",
+            Self::Explain => "解释",
+            Self::Summarize => "总结",
+            Self::Polish => "润色",
+            Self::Script => "脚本",
+            Self::Search => "网页搜索",
+            Self::Recognize => "识别",
+            Self::Info => "通用",
+            Self::More => "更多",
+        }
+    }
+
+    /// Raw SVG bytes embedded at compile time.
+    pub fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::Copy => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-copy.svg"
+            )),
+            Self::Cut => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-cut.svg"
+            )),
+            Self::Paste => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-paste.svg"
+            )),
+            Self::OpenUrls => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-open-urls.svg"
+            )),
+            Self::OpenPaths => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-open-paths.svg"
+            )),
+            Self::Text => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-text.svg"
+            )),
+            Self::Case => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-case.svg"
+            )),
+            Self::Words => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-words.svg"
+            )),
+            Self::Reverse => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-reverse.svg"
+            )),
+            Self::Trim => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-trim.svg"
+            )),
+            Self::Escape => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-escape.svg"
+            )),
+            Self::Deburr => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-deburr.svg"
+            )),
+            Self::Ai => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-ai.svg"
+            )),
+            Self::Translate => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-translate.svg"
+            )),
+            Self::Explain => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-explain.svg"
+            )),
+            Self::Summarize => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-summarize.svg"
+            )),
+            Self::Polish => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-polish.svg"
+            )),
+            Self::Script => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-script.svg"
+            )),
+            Self::Search => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-search.svg"
+            )),
+            Self::Recognize => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-recognize.svg"
+            )),
+            Self::Info => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-default.svg"
+            )),
+            Self::More => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-more.svg"
+            )),
+        }
+    }
+
+    /// All selectable icons, in picker order.
+    pub const ALL: &'static [ActionIcon] = &[
+        Self::Copy,
+        Self::Cut,
+        Self::Paste,
+        Self::OpenUrls,
+        Self::OpenPaths,
+        Self::Text,
+        Self::Case,
+        Self::Words,
+        Self::Reverse,
+        Self::Trim,
+        Self::Escape,
+        Self::Deburr,
+        Self::Ai,
+        Self::Translate,
+        Self::Explain,
+        Self::Summarize,
+        Self::Polish,
+        Self::Script,
+        Self::Search,
+        Self::Recognize,
+        Self::Info,
+    ];
+
+    /// Resolve a persisted id, falling back to the generic icon.
+    pub fn from_id(id: &str) -> Self {
+        if id == Self::More.id() {
+            return Self::More;
+        }
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|icon| icon.id() == id)
+            .unwrap_or(Self::Info)
+    }
+}
+
+/// Default icon for a bound action identifier.
+pub fn icon_for_action(action: &str) -> ActionIcon {
+    use rustytext_core::constants::{PROMPT_MARK, SCRIPT_MARK, SEARCHER_MARK};
+
+    if action.starts_with(PROMPT_MARK) {
+        return ActionIcon::Ai;
+    }
+    if action.starts_with(SCRIPT_MARK) {
+        return ActionIcon::Script;
+    }
+    if action.starts_with(SEARCHER_MARK) {
+        return ActionIcon::Search;
+    }
+    match action {
+        "copy" => ActionIcon::Copy,
+        "cut" => ActionIcon::Cut,
+        "paste" => ActionIcon::Paste,
+        "open_urls" => ActionIcon::OpenUrls,
+        "open_paths" => ActionIcon::OpenPaths,
+        "camel_case" | "pascal_case" | "lower_case" | "start_case" | "upper_case"
+        | "snake_case" | "kebab_case" | "constant_case" => ActionIcon::Case,
+        "words" => ActionIcon::Words,
+        "reverse" => ActionIcon::Reverse,
+        "trim" | "ltrim" | "rtrim" => ActionIcon::Trim,
+        "escape" | "unescape" => ActionIcon::Escape,
+        "deburr" => ActionIcon::Deburr,
+        _ => ActionIcon::Info,
+    }
+}
+
+/// Effective icon for a rule: explicit override, otherwise the action default.
+pub fn icon_for_rule(rule: &rustytext_core::model::Rule) -> ActionIcon {
+    rule.icon
+        .as_deref()
+        .map(ActionIcon::from_id)
+        .unwrap_or_else(|| icon_for_action(&rule.action))
+}
+
+/// Effective icon before runtime toolbar planning, for the settings rule editor.
+pub fn configured_icon_for_rule(
+    config: &rustytext_core::model::ConfigFile,
+    rule: &rustytext_core::model::Rule,
+) -> ActionIcon {
+    rustytext_core::toolbar::configured_rule_icon(config, rule)
+        .map(ActionIcon::from_id)
+        .unwrap_or_else(|| icon_for_action(&rule.action))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ActionIcon;
+
+    #[test]
+    fn all_icon_ids_round_trip() {
+        for icon in ActionIcon::ALL {
+            assert_eq!(ActionIcon::from_id(icon.id()), *icon);
+        }
+    }
+
+    #[test]
+    fn ai_dialog_icons_are_selectable() {
+        let ids: Vec<&str> = ActionIcon::ALL.iter().map(|icon| icon.id()).collect();
+        for id in ["translate", "explain", "summarize", "polish"] {
+            assert!(ids.contains(&id), "missing selectable icon: {id}");
+        }
+    }
+}

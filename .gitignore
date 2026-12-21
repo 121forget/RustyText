@@ -1,0 +1,80 @@
+# Rust build output
+/target/
+**/target/
+
+# JavaScript and package-manager caches
+node_modules/
+**/node_modules/
+.pnpm-store/
+.npm/
+
+# Local configuration and user data
+.env
+.env.*
+*.settings.dat
+*.log
+*.db
+*.sqlite
+*.sqlite3
+history.json
+secrets.dat
+config.json
+appdata*/
+*-appdata/
+
+# Credentials and key material
+credentials*
+*.key
+*.pem
+*.pfx
+*.p12
+*.crt
+*.cer
+*.der
+*.jks
+*.keystore
+*.secret
+*.token
+*.auth
+
+# Archives, installers, and compiled binaries
+*.zip
+*.7z
+*.rar
+*.tar
+*.gz
+*.msi
+*.exe
+*.dll
+*.node
+*.bin
+*.dmp
+
+# Generated screenshots, reports, and local test traces
+*-shots/
+*-debug/
+*-verify/
+coverage/
+CACHEDIR.TAG
+*.bmp
+*.png
+*.jpg
+*.jpeg
+*.csv
+
+# Local workspace metadata and imported reference material
+.obsidian/
+.workbuddy/
+reference/
+
+# Local compatibility recordings and internal development material
+/compat/
+/docs/
+/scripts/fixtures/
+/scripts/measure-idle.ps1
+/scripts/measure-settings-timeline.ps1
+/scripts/soak-t15.ps1
+/scripts/stress-t15.ps1
+/scripts/verify-installer.ps1
+/scripts/verify-installer-options.ps1
+**/.rust-anything/

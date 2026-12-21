@@ -1,0 +1,16 @@
+[package]
+name = "rustytext-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Pure logic units for TextGO (no UI, no network, no platform dependencies)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1.13"
+fancy-regex = "0.16"
+
+[dev-dependencies]
+serde_json = "1"

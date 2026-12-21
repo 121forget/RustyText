@@ -1,0 +1,67 @@
+[package]
+name = "rustytext-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "RustyText: low-footprint Windows selection toolbar (no WebView)"
+
+[[bin]]
+name = "rustytext"
+path = "src/main.rs"
+
+[dependencies]
+rustytext-core = { path = "../../crates/rustytext-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+winreg = "0.56"
+gpui-kit = "=1.0.0"
+raw-window-handle = "0.6"
+# Native toolbar icon rasterisation (SVG -> RGBA for GDI alpha blending).
+resvg = "0.49.0"
+# AI client (T12): OpenAI-compatible HTTP + SSE on a lazily started tokio runtime.
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots", "stream", "json", "charset", "http2"] }
+tokio = { version = "1", default-features = false, features = ["rt", "time", "sync"] }
+# Natural language matcher (T14): only the 10 reference languages; loaded on
+# first use of a natural-language rule.
+lingua = { version = "1.8.0", default-features = false, features = ["english", "chinese", "japanese", "korean", "russian", "french", "german", "spanish", "portuguese", "arabic"] }
+
+[dependencies.windows]
+version = "=0.62.2"
+features = [
+  "UI_ViewManagement",
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_System_Com",
+  "Win32_System_DataExchange",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_Ole",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+  "Win32_UI_Accessibility",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+]
+
+[dependencies.windows-sys]
+version = "0.61"
+features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Console",
+  "Win32_System_ProcessStatus",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_StationsAndDesktops",
+  "Win32_System_Threading",
+  "Win32_Security",
+  "Win32_Security_Cryptography",
+  "Win32_UI_Controls",
+  "Win32_UI_Controls_Dialogs",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+]
