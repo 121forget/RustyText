@@ -15,6 +15,7 @@
 
 mod icons;
 mod palette;
+mod updates;
 pub(crate) mod settings_model;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -33,6 +34,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use self::icons::AppIcon;
 use self::palette::Palette;
+use self::updates::{UpdateCheck, RELEASES_URL, REPOSITORY_URL};
 
 use rustytext_core::ai::{is_builtin_service, resolve_provider, ProviderError, BUILTIN_SERVICES};
 use rustytext_core::config::{export_config_json, validate_config, ValidationIssue};
@@ -136,6 +138,7 @@ enum ToggleTarget {
 struct SettingsView {
     config_path: String,
     version: &'static str,
+    update_check: UpdateCheck,
     draft: ConfigFile,
     saved: ConfigFile,
     palette: Palette,
@@ -332,6 +335,7 @@ impl SettingsView {
         let mut view = Self {
             config_path: init.config_path,
             version: init.version,
+            update_check: UpdateCheck::Idle,
             draft,
             saved: init.config,
             palette: Palette::for_mode(false),
@@ -4549,15 +4553,56 @@ impl SettingsView {
         root.into_any_element()
     }
 
+    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update_check, UpdateCheck::Checking) {
+            return;
+        }
+        self.update_check = UpdateCheck::Checking;
+        cx.notify();
+        let version = self.version;
+        let (send, receive) = tokio::sync::oneshot::channel();
+        if std::thread::Builder::new()
+            .name("rustytext-update-check".into())
+            .spawn(move || {
+                let _ = send.send(updates::check_latest_release(version));
+            })
+            .is_err()
+        {
+            self.update_check = UpdateCheck::Finished(Err("无法启动更新检查，请重试。".into()));
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |view, cx| {
+            let result = receive
+                .await
+                .unwrap_or_else(|_| Err("更新检查已中止，请重试。".into()));
+            let _ = view.update(cx, |this, cx| {
+                this.update_check = UpdateCheck::Finished(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn about_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
         let theme = Theme::global(cx);
-        let pending = |label| {
+        let check = if matches!(self.update_check, UpdateCheck::Checking) {
             div()
                 .text_sm()
-                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.muted))
-                .child(label)
+                .child("检查中…")
+                .into_any_element()
+        } else {
+            button(palette, "about-check-update", "检查更新", false)
+                .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(cx)))
+                .into_any_element()
+        };
+        let status = match &self.update_check {
+            UpdateCheck::Finished(Ok(Some(version))) => Some(format!("发现新版本 v{version}")),
+            UpdateCheck::Finished(Ok(None)) => Some("当前版本已是最新。".into()),
+            UpdateCheck::Finished(Err(error)) => Some(error.clone()),
+            _ => None,
         };
 
         div()
@@ -4592,10 +4637,41 @@ impl SettingsView {
                                             .child(format!("v{}", self.version)),
                                     ),
                             )
-                            .child(pending("检查更新").flex_shrink_0()),
+                            .child(div().flex_shrink_0().child(check)),
                     )
+                    .when_some(status, |card, status| {
+                        let mut row = div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(self.hint(&status));
+                        if matches!(&self.update_check, UpdateCheck::Finished(Ok(Some(_)))) {
+                            row = row.child(
+                                button(palette, "about-open-release", "查看发布页", true)
+                                    .self_start()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !crate::platform::open_target(RELEASES_URL) {
+                                            this.banner =
+                                                Some(Banner::err("无法打开 GitHub 发布页。"));
+                                            cx.notify();
+                                        }
+                                    })),
+                            );
+                        }
+                        card.child(row)
+                    })
                     .child(settings_divider(palette))
-                    .child(pending("GitHub 仓库").self_start()),
+                    .child(
+                        button(palette, "about-open-repository", "GitHub 仓库", false)
+                            .self_start()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !crate::platform::open_target(REPOSITORY_URL) {
+                                    this.banner =
+                                        Some(Banner::err("无法打开 GitHub 仓库。"));
+                                    cx.notify();
+                                }
+                            })),
+                    ),
             )
             .child(
                 card(palette, theme)

@@ -62,6 +62,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const APP_NAME: &str = "RustyText";
 const APP_ID: &str = "top.xylitol.rustytext";
+/// An earlier development build used a misspelled product identity.
+const MISNAMED_APP_ID: &str = "top.xylitol.rustytxet";
 /// Pre-rename configuration folder. Seeded into `APP_ID` once on first run so
 /// existing settings, credentials and history survive the rename.
 const LEGACY_APP_ID: &str = "top.xylitol.textgo.native";
@@ -136,29 +138,34 @@ fn load_app_icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
 /// deliberately left behind so the new identity folder starts clean.
 const LEGACY_MIGRATED_FILES: [&str; 3] = ["config.json", "secrets.dat", "history.json"];
 
-/// Seed the new identity folder from the pre-rename APPDATA folder on first
-/// run. Existing data under `target` is never overwritten.
+/// Seed the current identity folder from previous RustyText or TextGO-native
+/// data on first run. Existing data under `target` is never overwritten.
 fn migrate_legacy_app_data(base: &Path, target: &Path) {
     if target.exists() {
         return;
     }
-    let legacy = base.join(LEGACY_APP_ID);
-    if !legacy.is_dir() {
-        return;
-    }
-    let mut created = false;
-    for name in LEGACY_MIGRATED_FILES {
-        let src = legacy.join(name);
-        if !src.is_file() {
+    for legacy_id in [MISNAMED_APP_ID, LEGACY_APP_ID] {
+        let legacy = base.join(legacy_id);
+        if !legacy.is_dir() {
             continue;
         }
-        if !created {
-            if std::fs::create_dir_all(target).is_err() {
-                return;
+        let mut created = false;
+        for name in LEGACY_MIGRATED_FILES {
+            let src = legacy.join(name);
+            if !src.is_file() {
+                continue;
             }
-            created = true;
+            if !created {
+                if std::fs::create_dir_all(target).is_err() {
+                    return;
+                }
+                created = true;
+            }
+            let _ = std::fs::copy(&src, target.join(name));
         }
-        let _ = std::fs::copy(&src, target.join(name));
+        if created {
+            return;
+        }
     }
 }
 
@@ -2109,7 +2116,9 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{args_need_console, migrate_legacy_app_data, APP_ID, LEGACY_APP_ID};
+    use super::{
+        args_need_console, migrate_legacy_app_data, APP_ID, LEGACY_APP_ID, MISNAMED_APP_ID,
+    };
 
     #[test]
     fn console_stays_for_diagnostic_invocations() {
@@ -2168,6 +2177,42 @@ mod tests {
             std::fs::read_to_string(target.join("config.json")).unwrap(),
             "{\"new\":true}"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn misspelled_rustytext_identity_migrates_user_data() {
+        let base = std::env::temp_dir().join(format!(
+            "rustytext-misspelled-migrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let legacy = base.join(MISNAMED_APP_ID);
+        let target = base.join(APP_ID);
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("config.json"), "{\"schemaVersion\":1}").unwrap();
+        std::fs::write(legacy.join("secrets.dat"), b"encrypted test data").unwrap();
+        std::fs::write(legacy.join("history.json"), "[]").unwrap();
+        std::fs::write(legacy.join("native.log"), "old log").unwrap();
+
+        migrate_legacy_app_data(&base, &target);
+
+        assert_eq!(
+            std::fs::read_to_string(target.join("config.json")).unwrap(),
+            "{\"schemaVersion\":1}"
+        );
+        assert_eq!(
+            std::fs::read(target.join("secrets.dat")).unwrap(),
+            b"encrypted test data"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("history.json")).unwrap(),
+            "[]"
+        );
+        assert!(!target.join("native.log").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 }
