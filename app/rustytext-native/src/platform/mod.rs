@@ -277,6 +277,55 @@ pub fn foreground_window() -> Option<isize> {
     }
 }
 
+/// Activates `hwnd` and waits until Windows confirms it owns the foreground.
+/// The result popup calls this before synthesizing Ctrl+V so the paste lands
+/// in the application that originally owned the selection. Retries for up to
+/// 500 ms because foreground activation can be briefly deferred.
+pub fn focus_window(hwnd: isize) -> bool {
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    if hwnd == 0 {
+        return false;
+    }
+    let target = HWND(hwnd as *mut _);
+    unsafe {
+        if !IsWindow(Some(target)).as_bool() {
+            return false;
+        }
+        if IsIconic(target).as_bool() {
+            let _ = ShowWindow(target, SW_RESTORE);
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            let _ = SetForegroundWindow(target);
+            if GetForegroundWindow() == target {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// Returns the process's resident working-set pages to the OS. Called after
+/// the on-demand GPUI settings window closes and the process is back in the
+/// lightweight tray loop: the GPUI runtime leaves platform state behind, so
+/// without this trim the idle working set stays several megabytes above the
+/// tray baseline. Private commit is unchanged; pages are faulted back in on
+/// demand the next time they are touched.
+pub fn trim_working_set() {
+    use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
 /// Normalized executable path for the process owning `hwnd`.
 pub fn app_id_for_window(hwnd: isize) -> Option<String> {
     if hwnd == 0 {
@@ -483,5 +532,10 @@ mod tests {
     #[test]
     fn app_id_for_invalid_window_is_none() {
         assert_eq!(app_id_for_window(0), None);
+    }
+
+    #[test]
+    fn focus_window_rejects_null_handles() {
+        assert!(!focus_window(0));
     }
 }

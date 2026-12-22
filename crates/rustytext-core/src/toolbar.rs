@@ -54,6 +54,7 @@ pub fn toolbar_label(rule: &Rule) -> String {
         "constant_case" => "常量命名".into(),
         "words" => "拆分单词".into(),
         "deburr" => "去除变音符".into(),
+        "latex_to_omml" => "LaTeX 转 OMML".into(),
         other => other.to_string(),
     }
 }

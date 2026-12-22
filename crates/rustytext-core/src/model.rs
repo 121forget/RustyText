@@ -45,7 +45,10 @@ pub enum ToolbarPosition {
     BottomRight,
 }
 
-/// Toolbar size presets mirroring the reference `toolbarSize` setting.
+/// Legacy toolbar size presets from the reference `toolbarSize` setting.
+/// Kept for configuration compatibility; the live size is driven by
+/// [`Settings::toolbar_scale`], which allows continuous adjustments.
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolbarSize {
@@ -491,10 +494,16 @@ impl AppearanceMode {
 pub struct Settings {
     #[serde(default)]
     pub appearance_mode: AppearanceMode,
+    /// Optional user-supplied `.ico` file used for the tray/application icon.
+    /// Empty means the icon embedded in the executable is used.
+    #[serde(default)]
+    pub app_icon_path: String,
     #[serde(default)]
     pub use_unified_corner_radius: bool,
     #[serde(default = "default_unified_corner_radius")]
     pub unified_corner_radius: i64,
+    #[serde(default = "default_settings_corner_radius")]
+    pub settings_corner_radius: i64,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_true")]
@@ -520,6 +529,10 @@ pub struct Settings {
     pub toolbar_action_count: i64,
     #[serde(default)]
     pub toolbar_size: ToolbarSize,
+    /// Continuous toolbar scale in percent (60..=200). This is the value the
+    /// UI slider edits and the one used for rendering.
+    #[serde(default = "default_toolbar_scale", rename = "toolbarScale")]
+    pub toolbar_scale: i64,
     #[serde(default)]
     pub toolbar_position_offset_x: i64,
     #[serde(default)]
@@ -573,6 +586,9 @@ fn default_long_press_duration() -> i64 {
 fn default_action_count() -> i64 {
     crate::constants::TOOLBAR_ACTION_COUNT_DEFAULT
 }
+fn default_toolbar_scale() -> i64 {
+    crate::constants::TOOLBAR_SCALE_DEFAULT
+}
 fn default_auto_hide() -> i64 {
     crate::constants::TOOLBAR_AUTO_HIDE_DELAY_DEFAULT
 }
@@ -588,6 +604,9 @@ fn default_toolbar_animation_duration() -> i64 {
 fn default_unified_corner_radius() -> i64 {
     crate::constants::UNIFIED_CORNER_RADIUS_DEFAULT
 }
+fn default_settings_corner_radius() -> i64 {
+    crate::constants::SETTINGS_CORNER_RADIUS_DEFAULT
+}
 fn default_popup_corner_radius() -> i64 {
     crate::constants::POPUP_CORNER_RADIUS_DEFAULT
 }
@@ -602,12 +621,27 @@ fn default_history_size() -> i64 {
 }
 
 impl Settings {
+    /// Multiplier applied to toolbar logical dimensions. Out-of-range values
+    /// are clamped so a corrupted config cannot collapse the toolbar.
+    pub fn toolbar_scale_factor(&self) -> f64 {
+        use crate::constants::{TOOLBAR_SCALE_MAX, TOOLBAR_SCALE_MIN};
+        self.toolbar_scale
+            .clamp(TOOLBAR_SCALE_MIN, TOOLBAR_SCALE_MAX) as f64
+            / 100.0
+    }
+
     pub fn active_unified_corner_radius(&self) -> Option<i64> {
         use crate::constants::{UNIFIED_CORNER_RADIUS_MAX, UNIFIED_CORNER_RADIUS_MIN};
         self.use_unified_corner_radius.then(|| {
             self.unified_corner_radius
                 .clamp(UNIFIED_CORNER_RADIUS_MIN, UNIFIED_CORNER_RADIUS_MAX)
         })
+    }
+
+    /// Corner radius used by the settings window's own surfaces.
+    pub fn effective_settings_corner_radius(&self) -> i64 {
+        self.active_unified_corner_radius()
+            .unwrap_or(self.settings_corner_radius)
     }
 
     pub fn effective_toolbar_corner_radius(&self) -> i64 {
@@ -625,8 +659,10 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             appearance_mode: AppearanceMode::default(),
+            app_icon_path: String::new(),
             use_unified_corner_radius: false,
             unified_corner_radius: default_unified_corner_radius(),
+            settings_corner_radius: default_settings_corner_radius(),
             enabled: true,
             auto_start: true,
             force_get_selection: true,
@@ -637,6 +673,7 @@ impl Default for Settings {
             blacklist: Vec::new(),
             toolbar_action_count: default_action_count(),
             toolbar_size: ToolbarSize::default(),
+            toolbar_scale: default_toolbar_scale(),
             toolbar_position_offset_x: 0,
             toolbar_position_offset_y: 0,
             toolbar_position: ToolbarPosition::default(),

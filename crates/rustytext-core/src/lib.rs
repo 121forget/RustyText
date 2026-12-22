@@ -1,4 +1,4 @@
-//! Pure logic units for TextGO.
+//! Pure logic units for RustyText.
 //!
 //! No Windows API, no WebView, no network and no global state. All functions in
 //! this crate are deterministic and unit-testable, which also makes them the
@@ -13,6 +13,7 @@ pub mod gesture;
 pub mod history;
 pub mod import;
 pub mod js;
+pub mod latex;
 pub mod llm;
 pub mod matcher;
 pub mod model;

@@ -255,6 +255,8 @@ pub struct ActionReport {
     /// Lets the presenting UI follow the session that this action started.
     pub ai_session_id: Option<u64>,
     pub pending_prompt: Option<Box<PendingPrompt>>,
+    /// Plain text result to show in the existing result window.
+    pub popup_text: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -590,6 +592,20 @@ fn run_rule_action_inner(
                     ..Default::default()
                 },
                 history_text,
+            ))
+        }
+        ActionPlan::Popup { text, copy_on_popup } => {
+            if copy_on_popup {
+                ops.set_clipboard_text(&text)
+                    .map_err(|_| ActionError::clipboard())?;
+            }
+            Ok((
+                ActionReport {
+                    copied: copy_on_popup,
+                    popup_text: Some(text.clone()),
+                    ..Default::default()
+                },
+                Some(text),
             ))
         }
         ActionPlan::OpenTargets(targets) => {
@@ -1679,6 +1695,38 @@ mod tests {
             execute_rule_action_with(&with_clip, "x", &config, &mut ops, &services).unwrap();
         assert!(report.copied);
         assert_eq!(ops.written.last().map(String::as_str), Some("out"));
+    }
+
+    #[test]
+    fn latex_to_omml_defaults_to_result_popup_and_optional_copy() {
+        let config = base_config(ExecutionMode::Toolbar, Vec::new());
+        let mut ops = MockOps::default();
+        let report = run_rule_action(
+            &rule("latex_to_omml", ""),
+            r"$\frac{a}{b}$",
+            &config,
+            &mut ops,
+        )
+        .unwrap();
+        assert!(!report.copied);
+        assert!(ops.written.is_empty());
+        let text = report.popup_text.expect("popup text");
+        assert!(text.starts_with("<m:oMath"), "{text}");
+        assert!(text.contains("<m:f><m:num>"), "{text}");
+
+        let mut popup_copy = rule("latex_to_omml", "");
+        popup_copy.output_mode = Some(rustytext_core::model::OutputMode::Popup);
+        popup_copy.clipboard = Some(true);
+        let report = run_rule_action(
+            &popup_copy,
+            r"$\frac{a}{b}$",
+            &config,
+            &mut ops,
+        )
+        .unwrap();
+        assert!(report.copied);
+        assert_eq!(ops.written.len(), 1);
+        assert_eq!(report.popup_text.as_ref(), ops.written.first());
     }
 
     #[test]

@@ -512,7 +512,7 @@ pub fn spawn_worker_with_settings(
     let shared_thread = Arc::clone(&shared);
     let settings_thread = Arc::clone(&settings);
     let thread = thread::Builder::new()
-        .name("textgo-worker".into())
+        .name("rustytext-worker".into())
         .spawn(move || {
             worker_main(
                 shared_thread,

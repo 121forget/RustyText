@@ -20,6 +20,8 @@ gpui-kit = "=1.0.0"
 raw-window-handle = "0.6"
 # Native toolbar icon rasterisation (SVG -> RGBA for GDI alpha blending).
 resvg = "0.49.0"
+# User-uploaded PNG/ICO toolbar icons decoded into RGBA masks.
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 # AI client (T12): OpenAI-compatible HTTP + SSE on a lazily started tokio runtime.
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots", "stream", "json", "charset", "http2"] }
 tokio = { version = "1", default-features = false, features = ["rt", "time", "sync"] }

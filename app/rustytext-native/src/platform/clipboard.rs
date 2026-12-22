@@ -661,6 +661,53 @@ pub fn capture_selection_via_clipboard(request: &FallbackRequest) -> Result<Stri
     capture_with_trigger(request, || send_copy_keys(release_modifiers))
 }
 
+/// Synthesizes Ctrl+V through `SendInput` with [`INJECTED_INPUT_TAG`] attached.
+/// Held modifiers are released first so the paste reaches the source
+/// application instead of re-triggering one of our shortcuts. The key-up is
+/// delayed so editors that drop their paste buffer on key-up (RichEdit) still
+/// receive the full text. Returns a log-safe error message on failure.
+pub fn send_paste_keys() -> std::result::Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT, VK_V,
+    };
+
+    let size = std::mem::size_of::<INPUT>() as i32;
+    let release = [
+        key_input(VK_SHIFT, true),
+        key_input(VK_MENU, true),
+        key_input(VK_CONTROL, true),
+        key_input(VK_LWIN, true),
+    ];
+    let sent = unsafe { SendInput(&release, size) };
+    if sent != release.len() as u32 {
+        return Err(format!(
+            "SendInput sent {sent}/{} modifier release events",
+            release.len()
+        ));
+    }
+    let press = [key_input(VK_CONTROL, false), key_input(VK_V, false)];
+    let sent = unsafe { SendInput(&press, size) };
+    if sent != press.len() as u32 {
+        let undo = [key_input(VK_V, true), key_input(VK_CONTROL, true)];
+        unsafe { SendInput(&undo, size) };
+        return Err(format!(
+            "SendInput sent {sent}/{} paste events",
+            press.len()
+        ));
+    }
+    // Give the target time to read the clipboard before the key-up arrives.
+    std::thread::sleep(Duration::from_millis(100));
+    let release_paste = [key_input(VK_V, true), key_input(VK_CONTROL, true)];
+    let sent = unsafe { SendInput(&release_paste, size) };
+    if sent != release_paste.len() as u32 {
+        return Err(format!(
+            "SendInput sent {sent}/{} paste release events",
+            release_paste.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Reads the clipboard's Unicode text for actions (empty when unavailable or
 /// the clipboard holds no text). The content is never logged.
 pub fn get_clipboard_text() -> String {

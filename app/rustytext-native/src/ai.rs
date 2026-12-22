@@ -5,7 +5,7 @@
 //!   [`AiEngine`], never in a window. Closing the settings/result window or
 //!   pausing input does not cancel a running request; only explicit cancel,
 //!   a newer prompt/turn, retry, or process shutdown does.
-//! - A dedicated `textgo-ai` thread owns a current-thread tokio runtime and a
+//! - A dedicated `rustytext-ai` thread owns a current-thread tokio runtime and a
 //!   reused `reqwest::Client`. It is started lazily on the first prompt and is
 //!   the only place network I/O runs; hook callbacks never touch it.
 //! - Requests reuse `rustytext-core::llm` / `rustytext-core::ai` for body shaping,
@@ -266,7 +266,7 @@ impl AiEngineInner {
         let inner = Arc::clone(self);
         let (init_tx, init_rx) = mpsc::channel::<Result<EngineSender, String>>();
         let spawned = std::thread::Builder::new()
-            .name("textgo-ai".into())
+            .name("rustytext-ai".into())
             .spawn(move || {
                 let runtime = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()

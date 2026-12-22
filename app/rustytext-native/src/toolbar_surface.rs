@@ -164,6 +164,51 @@ impl Surface {
         }
     }
 
+    /// Composite a premultiplied RGBA image, preserving its original colours.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blend_rgba(
+        &mut self,
+        dest_x: i32,
+        dest_y: i32,
+        width: i32,
+        height: i32,
+        pixels: &[u8],
+        alpha: u8,
+    ) {
+        if alpha == 0 || width <= 0 || height <= 0 {
+            return;
+        }
+        let total = width as usize * height as usize;
+        for row in 0..height {
+            let y = dest_y + row;
+            if y < 0 || y >= self.height {
+                continue;
+            }
+            for col in 0..width {
+                let index = row as usize * width as usize + col as usize;
+                if index >= total || index * 4 + 3 >= pixels.len() {
+                    break;
+                }
+                let source = index * 4;
+                let a = pixels[source + 3];
+                if a == 0 {
+                    continue;
+                }
+                let scale = |value: u8| {
+                    ((value as u32 * alpha as u32 + 127) / 255) as u8
+                };
+                self.blend_premultiplied(
+                    dest_x + col,
+                    y,
+                    scale(pixels[source]),
+                    scale(pixels[source + 1]),
+                    scale(pixels[source + 2]),
+                    scale(a),
+                );
+            }
+        }
+    }
+
     /// Multiply every channel (including alpha) by `percent / 100`. Because
     /// pixels are premultiplied this uniformly fades the composited toolbar.
     pub fn scale_alpha(&mut self, percent: u8) {
@@ -313,5 +358,21 @@ mod tests {
         let px = surface.pixels[1];
         assert_eq!((px >> 24) & 0xff, 255);
         assert!((px & 0xff) >= 126 && (px & 0xff) <= 128);
+    }
+
+    #[test]
+    fn blend_rgba_preserves_premultiplied_colours() {
+        let mut surface = Surface::new(2, 1);
+        // Opaque red plus half-transparent premultiplied green.
+        let pixels = [255u8, 0, 0, 255, 0, 128, 0, 128];
+        surface.blend_rgba(0, 0, 2, 1, &pixels, 255);
+        let red = surface.pixels[0];
+        assert_eq!((red >> 24) & 0xff, 255);
+        assert_eq!((red >> 16) & 0xff, 255);
+        let half = surface.pixels[1];
+        let half_alpha = (half >> 24) & 0xff;
+        assert!((126..=130).contains(&half_alpha));
+        let green = (half >> 8) & 0xff;
+        assert!((126..=130).contains(&green));
     }
 }

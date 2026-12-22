@@ -15,7 +15,8 @@ pub(super) struct Palette {
     pub surface: u32,
     pub inset: u32,
     pub border: u32,
-    pub unified_radius: Option<Pixels>,
+    /// Effective corner radius for the settings window's own surfaces.
+    pub surface_radius: Option<Pixels>,
     pub divider: u32,
     pub text: u32,
     pub text_soft: u32,
@@ -40,7 +41,7 @@ impl Palette {
     pub(super) const fn for_mode(dark: bool) -> Self {
         if dark {
             Self {
-                unified_radius: None,
+                surface_radius: None,
                 bg: DARK_CANVAS,
                 surface: DARK_SURFACE,
                 inset: 0x212121,
@@ -66,7 +67,7 @@ impl Palette {
             }
         } else {
             Self {
-                unified_radius: None,
+                surface_radius: None,
                 bg: 0xf3f4f6,
                 surface: 0xffffff,
                 inset: 0xf9fafb,

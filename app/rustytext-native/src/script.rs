@@ -845,7 +845,7 @@ mod tests {
 
         // A configured but missing path must not silently fall back to PATH.
         let broken = rustytext_core::model::Settings {
-            node_path: "C:\\definitely-missing\\textgo-node.exe".into(),
+            node_path: "C:\\definitely-missing\\rustytext-node.exe".into(),
             ..Default::default()
         };
         let broken_runner = ScriptRunner::from_settings(&broken);
@@ -864,7 +864,7 @@ mod tests {
         let runner = ScriptRunner::new();
         // A missing configured path is used exclusively and reports missing.
         let broken = rustytext_core::model::Settings {
-            node_path: "C:\\definitely-missing\\textgo-node.exe".into(),
+            node_path: "C:\\definitely-missing\\rustytext-node.exe".into(),
             ..Default::default()
         };
         runner.apply_settings(&broken);

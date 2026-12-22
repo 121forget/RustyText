@@ -181,6 +181,11 @@ pub const BUILTIN_CASES: &[BuiltinCase] = &[
         pattern: r"^[A-Z0-9]+(?:_[A-Z0-9]+)+$",
         case_insensitive: false,
     },
+    BuiltinCase {
+        value: "latex",
+        pattern: r"^\s*(?:\$\$[\s\S]+\$\$|\$[^$\r\n]+\$|\\\([\s\S]+\\\)|\\\[[\s\S]+\\\]|(?=[\s\S]*(?:\\[a-zA-Z]{2,}|\^|_\{))[\s\S]+)\s*$",
+        case_insensitive: false,
+    },
 ];
 
 pub const PROGRAMMING_CASES: &[&str] = &[
@@ -904,6 +909,33 @@ mod tests {
                 expected,
                 "case={case} text={text:?}"
             );
+        }
+    }
+
+    #[test]
+    fn latex_builtin_case_matches_math_and_rejects_plain_text() {
+        for input in [
+            r"\frac{a}{b}",
+            r"$\frac{a}{b}$",
+            "$$E = mc^2$$",
+            r"\(x^2 + y^2 = 1\)",
+            r"\[x \in \mathbb{R}\]",
+            "x^2 + y_1",
+            "y_{1}",
+            r"\alpha + \beta",
+            r"\sum_{i=1}^{n} a_i",
+        ] {
+            assert!(builtin_matches("latex", input), "should match: {input:?}");
+        }
+        for input in [
+            "hello world",
+            "snake_case_name",
+            "user@example.com",
+            "12345",
+            "https://example.com",
+            "",
+        ] {
+            assert!(!builtin_matches("latex", input), "should not match: {input:?}");
         }
     }
 

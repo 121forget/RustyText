@@ -27,6 +27,7 @@ pub enum ActionIcon {
     Polish,
     Script,
     Search,
+    Formula,
     Recognize,
     Info,
     /// Toolbar overflow ("more") trigger; never stored in `Rule.icon` and not
@@ -57,6 +58,7 @@ impl ActionIcon {
             Self::Polish => "polish",
             Self::Script => "script",
             Self::Search => "search",
+            Self::Formula => "formula",
             Self::Recognize => "recognize",
             Self::Info => "info",
             Self::More => "more",
@@ -85,6 +87,7 @@ impl ActionIcon {
             Self::Polish => "润色",
             Self::Script => "脚本",
             Self::Search => "网页搜索",
+            Self::Formula => "公式",
             Self::Recognize => "识别",
             Self::Info => "通用",
             Self::More => "更多",
@@ -170,6 +173,10 @@ impl ActionIcon {
                 env!("CARGO_MANIFEST_DIR"),
                 "/assets/icons/act-search.svg"
             )),
+            Self::Formula => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-formula.svg"
+            )),
             Self::Recognize => include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/assets/icons/act-recognize.svg"
@@ -206,6 +213,7 @@ impl ActionIcon {
         Self::Polish,
         Self::Script,
         Self::Search,
+        Self::Formula,
         Self::Recognize,
         Self::Info,
     ];
@@ -249,37 +257,86 @@ pub fn icon_for_action(action: &str) -> ActionIcon {
         "trim" | "ltrim" | "rtrim" => ActionIcon::Trim,
         "escape" | "unescape" => ActionIcon::Escape,
         "deburr" => ActionIcon::Deburr,
+        "latex_to_omml" => ActionIcon::Formula,
         _ => ActionIcon::Info,
     }
 }
 
-/// Effective icon for a rule: explicit override, otherwise the action default.
-pub fn icon_for_rule(rule: &rustytext_core::model::Rule) -> ActionIcon {
-    rule.icon
-        .as_deref()
-        .map(ActionIcon::from_id)
-        .unwrap_or_else(|| icon_for_action(&rule.action))
+/// A resolved button icon: either a built-in vector glyph or a user-uploaded
+/// image file (`custom:<path>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconSource<'a> {
+    Builtin(ActionIcon),
+    Custom(&'a str),
+}
+
+/// Resolve a persisted icon id, falling back to `fallback` when absent.
+pub fn icon_source_for_id<'a>(
+    id: Option<&'a str>,
+    fallback: ActionIcon,
+) -> IconSource<'a> {
+    match id {
+        Some(id) => match rustytext_core::constants::custom_icon_path(id) {
+            Some(path) => IconSource::Custom(path),
+            None => IconSource::Builtin(ActionIcon::from_id(id)),
+        },
+        None => IconSource::Builtin(fallback),
+    }
+}
+
+/// Effective icon for a runtime rule (already resolved by toolbar planning).
+pub fn rule_icon_source(rule: &rustytext_core::model::Rule) -> IconSource<'_> {
+    icon_source_for_id(rule.icon.as_deref(), icon_for_action(&rule.action))
 }
 
 /// Effective icon before runtime toolbar planning, for the settings rule editor.
-pub fn configured_icon_for_rule(
-    config: &rustytext_core::model::ConfigFile,
-    rule: &rustytext_core::model::Rule,
-) -> ActionIcon {
-    rustytext_core::toolbar::configured_rule_icon(config, rule)
-        .map(ActionIcon::from_id)
-        .unwrap_or_else(|| icon_for_action(&rule.action))
+pub fn configured_icon_source<'a>(
+    config: &'a rustytext_core::model::ConfigFile,
+    rule: &'a rustytext_core::model::Rule,
+) -> IconSource<'a> {
+    icon_source_for_id(
+        rustytext_core::toolbar::configured_rule_icon(config, rule),
+        icon_for_action(&rule.action),
+    )
+}
+
+/// Effective icon for an AI prompt entry.
+pub fn prompt_icon_source<'a>(
+    prompt: &'a rustytext_core::model::Prompt,
+) -> IconSource<'a> {
+    icon_source_for_id(prompt.icon.as_deref(), ActionIcon::Ai)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ActionIcon;
+    use super::{icon_source_for_id, ActionIcon, IconSource};
 
     #[test]
     fn all_icon_ids_round_trip() {
         for icon in ActionIcon::ALL {
             assert_eq!(ActionIcon::from_id(icon.id()), *icon);
         }
+    }
+
+    #[test]
+    fn custom_icon_ids_resolve_to_their_path() {
+        assert_eq!(
+            icon_source_for_id(Some("custom:C:\\icons\\star.png"), ActionIcon::Ai),
+            IconSource::Custom("C:\\icons\\star.png")
+        );
+        assert_eq!(
+            icon_source_for_id(Some("copy"), ActionIcon::Ai),
+            IconSource::Builtin(ActionIcon::Copy)
+        );
+        assert_eq!(
+            icon_source_for_id(None, ActionIcon::Info),
+            IconSource::Builtin(ActionIcon::Info)
+        );
+        // Empty custom ids are not valid files and fall back like unknown ids.
+        assert_eq!(
+            icon_source_for_id(Some("custom:"), ActionIcon::Ai),
+            IconSource::Builtin(ActionIcon::Info)
+        );
     }
 
     #[test]

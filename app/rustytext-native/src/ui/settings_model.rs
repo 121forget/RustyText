@@ -1208,9 +1208,9 @@ pub fn move_provider(config: &mut ConfigFile, index: usize, delta: isize) {
 }
 
 /// Action suggestions shown as a hint in the rules editor.
-pub const ACTION_HINTS: &str = "动作：copy、open_urls、open_paths、命名/文本转换（camel_case、snake_case、deburr 等）、searcher-<id>、prompt-<id>、script-<id>；cut/paste/replace/popup 暂不支持";
+pub const ACTION_HINTS: &str = "动作：copy、open_urls、open_paths、命名/文本转换（camel_case、snake_case、deburr 等）、latex_to_omml（LaTeX 转 OMML）、searcher-<id>、prompt-<id>、script-<id>；cut/paste/replace 暂不支持，popup 使用结果弹窗，latex_to_omml 未配置时默认打开结果弹窗";
 /// Case suggestions shown as a hint in the rules editor.
-pub const CASE_HINTS: &str = "case：内置类型（url/email/numbers/camel_case 等）、自然语言（en/zh/ja 等，Lingua）、编程语言（py/rs/js 等，启发式）、regexp-<id>、predicate-<id>（JS 条件）、model-<id>（推断暂不支持）或留空匹配全部";
+pub const CASE_HINTS: &str = "case：内置类型（url/email/numbers/latex/camel_case 等）、自然语言（en/zh/ja 等，Lingua）、编程语言（py/rs/js 等，启发式）、regexp-<id>、predicate-<id>（JS 条件）、model-<id>（推断暂不支持）或留空匹配全部";
 
 /// One selectable recognition (`case`) or action value with its group label.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1265,6 +1265,8 @@ fn builtin_cn(value: &str) -> &'static str {
         "deburr" => "去除变音符",
         "escape" => "HTML 转义",
         "unescape" => "HTML 反转义",
+        "latex" => "LaTeX 公式",
+        "latex_to_omml" => "LaTeX 转 OMML",
         _ => "",
     }
 }

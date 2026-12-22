@@ -5,12 +5,13 @@
 use crate::constants::{
     LLM_PROVIDERS, MODEL_MARK, POPUP_CORNER_RADIUS_MAX, POPUP_CORNER_RADIUS_MIN,
     POPUP_FONT_SIZE_MAX, POPUP_FONT_SIZE_MIN, POPUP_OPACITY_MAX, POPUP_OPACITY_MIN, PREDICATE_MARK,
-    PROMPT_MARK, REGEXP_MARK, SCRIPT_MARK, SEARCHER_MARK, TOOLBAR_ACTION_COUNT_MAX,
-    TOOLBAR_ACTION_COUNT_MIN, TOOLBAR_ANIMATION_DURATION_MAX, TOOLBAR_ANIMATION_DURATION_MIN,
-    TOOLBAR_AUTO_HIDE_DELAY_MAX, TOOLBAR_AUTO_HIDE_DELAY_MIN, TOOLBAR_CORNER_RADIUS_MAX,
-    TOOLBAR_CORNER_RADIUS_MIN, TOOLBAR_OPACITY_MAX, TOOLBAR_OPACITY_MIN,
-    TOOLBAR_POSITION_OFFSET_MAX, TOOLBAR_POSITION_OFFSET_MIN, UNIFIED_CORNER_RADIUS_MAX,
-    UNIFIED_CORNER_RADIUS_MIN,
+    PROMPT_MARK, REGEXP_MARK, SCRIPT_MARK, SEARCHER_MARK, SETTINGS_CORNER_RADIUS_MAX,
+    SETTINGS_CORNER_RADIUS_MIN, TOOLBAR_ACTION_COUNT_MAX, TOOLBAR_ACTION_COUNT_MIN,
+    TOOLBAR_ANIMATION_DURATION_MAX, TOOLBAR_ANIMATION_DURATION_MIN, TOOLBAR_AUTO_HIDE_DELAY_MAX,
+    TOOLBAR_AUTO_HIDE_DELAY_MIN, TOOLBAR_CORNER_RADIUS_MAX, TOOLBAR_CORNER_RADIUS_MIN,
+    TOOLBAR_OPACITY_MAX, TOOLBAR_OPACITY_MIN, TOOLBAR_POSITION_OFFSET_MAX,
+    TOOLBAR_POSITION_OFFSET_MIN, TOOLBAR_SCALE_MAX, TOOLBAR_SCALE_MIN,
+    UNIFIED_CORNER_RADIUS_MAX, UNIFIED_CORNER_RADIUS_MIN, validate_icon_id,
 };
 use crate::matcher::{builtin_case, natural_prompt_value, PROGRAMMING_CASES};
 use crate::model::{ConfigFile, NATURAL_CASES};
@@ -43,6 +44,7 @@ pub const BUILTIN_ACTIONS: &[&str] = &[
     "deburr",
     "escape",
     "unescape",
+    "latex_to_omml",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +161,11 @@ pub fn validate_config(config: &ConfigFile) -> Vec<ValidationIssue> {
             if let Err(message) = action_is_known(config, &rule.action) {
                 issues.push(ValidationIssue::new(format!("{base}.action"), message));
             }
+            if let Some(icon) = rule.icon.as_deref() {
+                if let Err(message) = validate_icon_id(icon) {
+                    issues.push(ValidationIssue::new(format!("{base}.icon"), message));
+                }
+            }
         }
     }
 
@@ -206,6 +213,11 @@ pub fn validate_config(config: &ConfigFile) -> Vec<ValidationIssue> {
         if !prompt.provider.is_empty() && !LLM_PROVIDERS.contains(&prompt.provider.as_str()) {
             // Custom providers are allowed by the product; this is informational only.
             let _ = &prompt.provider;
+        }
+        if let Some(icon) = prompt.icon.as_deref() {
+            if let Err(message) = validate_icon_id(icon) {
+                issues.push(ValidationIssue::new(format!("{base}.icon"), message));
+            }
         }
     }
 
@@ -256,6 +268,12 @@ pub fn validate_config(config: &ConfigFile) -> Vec<ValidationIssue> {
             UNIFIED_CORNER_RADIUS_MAX,
         ),
         (
+            "settingsCornerRadius",
+            settings.settings_corner_radius,
+            SETTINGS_CORNER_RADIUS_MIN,
+            SETTINGS_CORNER_RADIUS_MAX,
+        ),
+        (
             "toolbarCornerRadius",
             settings.toolbar_corner_radius,
             TOOLBAR_CORNER_RADIUS_MIN,
@@ -266,6 +284,12 @@ pub fn validate_config(config: &ConfigFile) -> Vec<ValidationIssue> {
             settings.toolbar_opacity,
             TOOLBAR_OPACITY_MIN,
             TOOLBAR_OPACITY_MAX,
+        ),
+        (
+            "toolbarScale",
+            settings.toolbar_scale,
+            TOOLBAR_SCALE_MIN,
+            TOOLBAR_SCALE_MAX,
         ),
         (
             "toolbarAnimationDuration",
@@ -299,6 +323,20 @@ pub fn validate_config(config: &ConfigFile) -> Vec<ValidationIssue> {
             ));
         }
     }
+    if !settings.app_icon_path.is_empty() {
+        if !settings.app_icon_path.to_ascii_lowercase().ends_with(".ico") {
+            issues.push(ValidationIssue::new(
+                "settings.appIconPath",
+                "must be a .ico file",
+            ));
+        }
+        if settings.app_icon_path.len() > 4096 {
+            issues.push(ValidationIssue::new(
+                "settings.appIconPath",
+                "must be at most 4096 characters",
+            ));
+        }
+    }
     if !(500..=2000).contains(&settings.long_press_duration) {
         issues.push(ValidationIssue::new(
             "settings.longPressDuration",
@@ -328,12 +366,39 @@ pub struct ImportReport {
     pub accepted: bool,
 }
 
+/// Older configurations only had the three `toolbarSize` presets. When the
+/// new continuous `toolbarScale` field is absent, carry the old choice over so
+/// upgrading does not silently reset the toolbar size.
+fn migrate_legacy_toolbar_scale(config: &mut ConfigFile, json_text: &str) {
+    let value = match serde_json::from_str::<serde_json::Value>(json_text) {
+        Ok(value) => value,
+        Err(_) => return,
+    };
+    let settings = match value.get("settings") {
+        Some(settings) => settings,
+        None => return,
+    };
+    if settings.get("toolbarScale").is_some() {
+        return;
+    }
+    let preset = match settings.get("toolbarSize").and_then(|v| v.as_str()) {
+        Some(preset) => preset,
+        None => return,
+    };
+    config.settings.toolbar_scale = match preset {
+        "small" => 88,
+        "large" => 112,
+        _ => 100,
+    };
+}
+
 /// Parse an import JSON document. Unknown fields are preserved by the model's
 /// flatten maps; validation issues are returned so the UI can show exactly
 /// which rules would be disabled rather than dropping them silently.
 pub fn import_config(json_text: &str) -> Result<ImportReport, String> {
     let mut config: ConfigFile =
         serde_json::from_str(json_text).map_err(|e| format!("invalid config JSON: {e}"))?;
+    migrate_legacy_toolbar_scale(&mut config, json_text);
     if config.schema_version == 0 {
         // Documents without a version are likely legacy exports; do not guess.
         config.schema_version = 0;
@@ -350,7 +415,12 @@ pub fn import_config(json_text: &str) -> Result<ImportReport, String> {
 /// Load configuration or return a default when the file does not exist.
 pub fn load_config(path: &Path) -> Result<ConfigFile, String> {
     match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("config parse failed: {e}")),
+        Ok(text) => {
+            let mut config: ConfigFile =
+                serde_json::from_str(&text).map_err(|e| format!("config parse failed: {e}"))?;
+            migrate_legacy_toolbar_scale(&mut config, &text);
+            Ok(config)
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(default_config()),
         Err(err) => Err(format!("config read failed: {err}")),
     }
@@ -418,7 +488,11 @@ mod tests {
         let config = default_config();
         assert!(validate_config(&config).is_empty());
         assert_eq!(config.settings.toolbar_size, ToolbarSize::Medium);
+        assert_eq!(config.settings.app_icon_path, "");
+        assert_eq!(config.settings.toolbar_scale, 100);
+        assert_eq!(config.settings.toolbar_scale_factor(), 1.0);
         assert_eq!(config.settings.toolbar_corner_radius, 8);
+        assert_eq!(config.settings.settings_corner_radius, 8);
         assert_eq!(config.settings.toolbar_opacity, 95);
         assert_eq!(config.settings.toolbar_animation, ToolbarAnimation::Fly);
         assert_eq!(config.settings.toolbar_animation_duration, 100);
@@ -426,6 +500,21 @@ mod tests {
         assert_eq!(config.settings.popup_opacity, 100);
         assert_eq!(config.settings.popup_font_size, 14);
         assert!(!config.settings.popup_line_wrapping);
+    }
+
+    #[test]
+    fn legacy_toolbar_preset_maps_to_continuous_scale() {
+        let report = import_config(
+            r#"{"schemaVersion":1,"settings":{"toolbarSize":"large"}}"#,
+        )
+        .unwrap();
+        assert_eq!(report.config.settings.toolbar_scale, 112);
+
+        let report = import_config(
+            r#"{"schemaVersion":1,"settings":{"toolbarSize":"small","toolbarScale":150}}"#,
+        )
+        .unwrap();
+        assert_eq!(report.config.settings.toolbar_scale, 150);
     }
 
     #[test]
@@ -440,6 +529,7 @@ mod tests {
         assert_eq!(config.settings.active_unified_corner_radius(), None);
         assert_eq!(config.settings.effective_toolbar_corner_radius(), 21);
         assert_eq!(config.settings.effective_popup_corner_radius(), 5);
+        assert_eq!(config.settings.effective_settings_corner_radius(), 8);
 
         config.settings.use_unified_corner_radius = true;
         config.settings.unified_corner_radius = 0;
@@ -449,10 +539,12 @@ mod tests {
         assert_eq!(restored.settings.active_unified_corner_radius(), Some(0));
         assert_eq!(restored.settings.effective_toolbar_corner_radius(), 0);
         assert_eq!(restored.settings.effective_popup_corner_radius(), 0);
+        assert_eq!(restored.settings.effective_settings_corner_radius(), 0);
 
         restored.settings.use_unified_corner_radius = false;
         assert_eq!(restored.settings.effective_toolbar_corner_radius(), 21);
         assert_eq!(restored.settings.effective_popup_corner_radius(), 5);
+        assert_eq!(restored.settings.effective_settings_corner_radius(), 8);
         restored.settings.unified_corner_radius = UNIFIED_CORNER_RADIUS_MAX + 1;
         assert!(validate_config(&restored)
             .iter()
@@ -598,10 +690,13 @@ mod tests {
         config.settings.toolbar_position_offset_x = -999;
         config.settings.toolbar_auto_hide_delay = 0;
         config.settings.toolbar_corner_radius = 99;
-        config.settings.toolbar_opacity = 10;
+        config.settings.toolbar_opacity = 5;
         config.settings.toolbar_animation_duration = 500;
+        config.settings.toolbar_scale = 5;
+        config.settings.app_icon_path = "C:\\icon.png".into();
+        config.settings.settings_corner_radius = 99;
         config.settings.popup_corner_radius = 30;
-        config.settings.popup_opacity = 50;
+        config.settings.popup_opacity = 5;
         config.settings.popup_font_size = 30;
         config.settings.history_size = -1;
         config.prompts.push(Prompt {
@@ -649,6 +744,9 @@ mod tests {
             "toolbarCornerRadius",
             "toolbarOpacity",
             "toolbarAnimationDuration",
+            "toolbarScale",
+            "appIconPath",
+            "settingsCornerRadius",
             "popupCornerRadius",
             "popupOpacity",
             "popupFontSize",
@@ -665,6 +763,45 @@ mod tests {
                 "missing issue: {needle}; got {issues:?}"
             );
         }
+    }
+
+    #[test]
+    fn validation_accepts_supported_custom_icons_and_rejects_others() {
+        let mut config = default_config();
+        config.shortcuts.insert(
+            "Meta+KeyK".into(),
+            Shortcut {
+                rules: vec![Rule {
+                    id: "r".into(),
+                    case: "numbers".into(),
+                    action: "copy".into(),
+                    icon: Some("custom:C:\\icons\\star.png".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        config.prompts.push(Prompt {
+            id: "p".into(),
+            provider: "openai".into(),
+            model: "m".into(),
+            icon: Some("custom:C:\\icons\\star.jpg".into()),
+            ..Default::default()
+        });
+        let issues = validate_config(&config);
+        assert!(
+            !issues
+                .iter()
+                .any(|issue| issue.path == "shortcuts.Meta+KeyK.rules[0].icon"),
+            "supported custom icon should pass: {issues:?}"
+        );
+        assert!(
+            issues.iter().any(|issue| issue.path == "prompts[0].icon"),
+            "unsupported custom icon extension should be reported: {issues:?}"
+        );
+
+        config.prompts[0].icon = Some("custom:C:\\icons\\star.svg".into());
+        assert!(validate_config(&config).is_empty());
     }
 
     #[test]

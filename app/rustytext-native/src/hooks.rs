@@ -615,7 +615,7 @@ pub fn start_hooks(
     let thread_stop = Arc::clone(&stop);
     let thread_event = Arc::clone(&stop_event);
     let thread = thread::Builder::new()
-        .name("textgo-hooks".into())
+        .name("rustytext-hooks".into())
         .spawn(move || {
             hook_thread_main(
                 shared,

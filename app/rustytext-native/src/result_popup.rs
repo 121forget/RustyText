@@ -8,6 +8,7 @@ use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rustytext_core::ai::{SessionSnapshot, SessionStatus, MAX_FOLLOW_UP_CHARS};
+use rustytext_core::constants::{POPUP_CORNER_RADIUS_MAX, POPUP_OPACITY_MAX, POPUP_OPACITY_MIN};
 use rustytext_core::gesture::Point;
 use rustytext_core::model::{Settings, NATURAL_CASES};
 use windows_sys::Win32::Foundation::{
@@ -40,6 +41,7 @@ const FOLLOW_UP: i32 = 107;
 const TARGET: i32 = 108;
 const TRANSLATE: i32 = 109;
 const SCROLL: i32 = 110;
+const INSERT: i32 = 111;
 
 const INSET: i32 = 14;
 const ICON_BUTTON: i32 = 32;
@@ -127,6 +129,7 @@ enum PopupIcon {
     Pin,
     Close,
     Copy,
+    Insert,
     Translate,
     ChatPlus,
     Send,
@@ -136,10 +139,11 @@ enum PopupIcon {
 
 impl PopupIcon {
     #[cfg(test)]
-    const ALL: [PopupIcon; 8] = [
+    const ALL: [PopupIcon; 9] = [
         Self::Pin,
         Self::Close,
         Self::Copy,
+        Self::Insert,
         Self::Translate,
         Self::ChatPlus,
         Self::Send,
@@ -160,6 +164,10 @@ impl PopupIcon {
             Self::Copy => include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/assets/icons/copy.svg"
+            )),
+            Self::Insert => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/popup-insert.svg"
             )),
             Self::Translate => include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -203,6 +211,8 @@ struct Revision {
 pub enum ResultRequest {
     Session(u64),
     PendingPrompt(Arc<PendingPrompt>),
+    /// Plain text result from a built-in text action, shown in the same window.
+    Text(String),
 }
 
 struct WindowState {
@@ -210,6 +220,11 @@ struct WindowState {
     history: Option<Arc<HistoryHandle>>,
     session_id: Cell<Option<u64>>,
     pending: RefCell<Option<Arc<PendingPrompt>>>,
+    /// Window that owned the selection before the popup opened; the insert
+    /// button hands focus back to it before pasting the result.
+    source_window: Option<isize>,
+    /// True for a built-in text result (no AI session or follow-up composer).
+    plain: bool,
     target: Cell<usize>,
     target_list: Cell<HWND>,
     pinned: Cell<bool>,
@@ -250,6 +265,7 @@ impl WindowState {
             .as_ref()
             .is_some_and(|draft| !draft.is_question());
         let composing = self.composing.get();
+        let plain = self.plain;
         let header_w = self.px(HEADER_BUTTON_W);
         let header_h = self.px(HEADER_BUTTON_H);
         let gap = self.px(8);
@@ -290,11 +306,19 @@ impl WindowState {
             body_h,
         );
         place(COPY, !choosing_translation, pad, footer, button_h, button_h);
-        let question_left = pad + button_h + gap;
+        place(
+            INSERT,
+            !choosing_translation,
+            pad + button_h + gap,
+            footer,
+            button_h,
+            button_h,
+        );
+        let question_left = pad + 2 * (button_h + gap);
         let question_w = right - button_h - gap - question_left;
         place(
             QUESTION,
-            !choosing_translation && composing,
+            !choosing_translation && !plain && composing,
             question_left,
             footer,
             question_w,
@@ -302,7 +326,7 @@ impl WindowState {
         );
         place(
             FOLLOW_UP,
-            !choosing_translation,
+            !choosing_translation && !plain,
             right - button_h,
             footer,
             button_h,
@@ -352,7 +376,9 @@ impl WindowState {
             let has_question = !read_text(entry).trim().is_empty();
             EnableWindow(
                 follow,
-                i32::from(self.can_follow.get() && (!self.composing.get() || has_question)),
+                i32::from(
+                    !self.plain && self.can_follow.get() && (!self.composing.get() || has_question),
+                ),
             );
             InvalidateRect(follow, null(), 0);
             let translate = GetDlgItem(hwnd, TRANSLATE);
@@ -492,7 +518,7 @@ impl WindowState {
     }
 
     fn follow_up(&self, hwnd: HWND) {
-        if !self.can_follow.get() {
+        if self.plain || !self.can_follow.get() {
             return;
         }
         let entry = unsafe { GetDlgItem(hwnd, QUESTION) };
@@ -566,6 +592,44 @@ impl WindowState {
         self.layout(hwnd);
         self.controls(hwnd);
     }
+
+    /// Hands focus back to the source application and pastes the result over
+    /// its selection through the clipboard. Mirrors the reference popup's
+    /// `replaceSelection`: the result stays on the clipboard so the delayed
+    /// paste can never read restored contents.
+    fn insert_result(&self, hwnd: HWND) {
+        let text = self.copy_text.borrow().clone();
+        if text.is_empty() {
+            return;
+        }
+        let Some(source) = self.source_window.filter(|window| *window != 0) else {
+            unsafe { set_text(GetDlgItem(hwnd, STATUS), "插入失败：未找到原窗口") };
+            return;
+        };
+        if crate::platform::clipboard::set_clipboard_text(&text).is_err() {
+            unsafe { set_text(GetDlgItem(hwnd, STATUS), "插入失败，请重试") };
+            return;
+        }
+        self.dismiss_target_list();
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        if !crate::platform::focus_window(source) {
+            unsafe {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                SetForegroundWindow(hwnd);
+                set_text(GetDlgItem(hwnd, STATUS), "插入失败：无法切回原窗口");
+            }
+            return;
+        }
+        if crate::platform::clipboard::send_paste_keys().is_err() {
+            unsafe {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                SetForegroundWindow(hwnd);
+                set_text(GetDlgItem(hwnd, STATUS), "插入失败，请重试");
+            }
+        }
+    }
 }
 
 impl Drop for WindowState {
@@ -598,7 +662,9 @@ impl ResultPopup {
         settings: &Settings,
         engine: Arc<AiEngine>,
         history: Option<Arc<HistoryHandle>>,
+        source_window: Option<isize>,
     ) -> Result<Self, String> {
+        let source_window = source_window.or_else(crate::platform::foreground_window);
         let instance = register_class()?;
         register_scroll_class()?;
         register_target_class()?;
@@ -624,11 +690,13 @@ impl ResultPopup {
             screen.y - height - px(14)
         }
         .clamp(work.top, (work.bottom - height).max(work.top));
-        let (session_id, pending) = match request {
-            ResultRequest::Session(id) => (Some(id), None),
-            ResultRequest::PendingPrompt(draft) => (None, Some(draft)),
+        let (session_id, pending, plain_text) = match request {
+            ResultRequest::Session(id) => (Some(id), None, None),
+            ResultRequest::PendingPrompt(draft) => (None, Some(draft), None),
+            ResultRequest::Text(text) => (None, None, Some(text)),
         };
-        let asking = pending.as_ref().is_some_and(|draft| draft.is_question());
+        let plain = plain_text.is_some();
+        let asking = !plain && pending.as_ref().is_some_and(|draft| draft.is_question());
         let palette = PopupPalette::current();
         let data = Box::new(WindowState {
             palette,
@@ -636,6 +704,8 @@ impl ResultPopup {
             history,
             session_id: Cell::new(session_id),
             pending: RefCell::new(pending),
+            source_window,
+            plain,
             target: Cell::new(0),
             target_list: Cell::new(null_mut()),
             pinned: Cell::new(false),
@@ -714,6 +784,7 @@ impl ResultPopup {
             status,
             body,
             button(COPY, "复制结果"),
+            button(INSERT, "插入结果"),
             question,
             button(FOLLOW_UP, if asking { "发送" } else { "继续提问" }),
             target,
@@ -801,6 +872,14 @@ impl ResultPopup {
             popup.data.tooltip = create_tooltips(hwnd, instance, scale);
             apply_tooltip_palette(popup.data.tooltip, palette);
             EnableWindow(GetDlgItem(hwnd, COPY), 0);
+            EnableWindow(GetDlgItem(hwnd, INSERT), 0);
+            if let Some(text) = plain_text {
+                set_text(status, "已完成");
+                set_text(body, &text);
+                *popup.data.copy_text.borrow_mut() = text;
+                EnableWindow(GetDlgItem(hwnd, COPY), 1);
+                EnableWindow(GetDlgItem(hwnd, INSERT), 1);
+            }
             if let Some(draft) = popup.data.pending.borrow().as_ref() {
                 set_text(
                     status,
@@ -812,7 +891,11 @@ impl ResultPopup {
                 );
                 set_text(body, draft.source());
             }
-            let radius = px(settings.effective_popup_corner_radius().clamp(0, 18) as i32);
+            let radius = px(
+                settings
+                    .effective_popup_corner_radius()
+                    .clamp(0, POPUP_CORNER_RADIUS_MAX) as i32,
+            );
             if radius > 0 {
                 let region =
                     CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
@@ -820,7 +903,11 @@ impl ResultPopup {
                     DeleteObject(region);
                 }
             }
-            let opacity = (settings.popup_opacity.clamp(80, 100) * 255 / 100) as u8;
+            let opacity = (settings
+                .popup_opacity
+                .clamp(POPUP_OPACITY_MIN, POPUP_OPACITY_MAX)
+                * 255
+                / 100) as u8;
             SetLayeredWindowAttributes(hwnd, 0, opacity, LWA_ALPHA);
             popup.data.layout(hwnd);
             popup.data.controls(hwnd);
@@ -842,6 +929,8 @@ impl ResultPopup {
             SetForegroundWindow(hwnd);
             if asking {
                 SetFocus(question);
+            } else if plain {
+                SetFocus(body);
             }
         }
         Ok(popup)
@@ -977,6 +1066,7 @@ impl ResultPopup {
                 String::new()
             };
             EnableWindow(GetDlgItem(self.hwnd, COPY), i32::from(copyable));
+            EnableWindow(GetDlgItem(self.hwnd, INSERT), i32::from(copyable));
             let can_follow = (snapshot.status == SessionStatus::Completed && copyable)
                 || (snapshot.status != SessionStatus::Streaming && !question.is_empty());
             self.data.can_follow.set(can_follow);
@@ -1370,6 +1460,7 @@ unsafe extern "system" fn window_proc(
                         }
                     }
                 }
+                INSERT => state.insert_result(hwnd),
                 TRANSLATE | FOLLOW_UP if !state.submitting.replace(true) => {
                     if id == TRANSLATE {
                         state.start_translation(hwnd);
@@ -2056,7 +2147,7 @@ unsafe fn create_tooltips(hwnd: HWND, instance: HINSTANCE, scale: f64) -> HWND {
         let empty = [0u16];
         let _ = SetWindowTheme(tip, empty.as_ptr(), empty.as_ptr());
         SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, scaled(scale, 280) as LPARAM);
-        for id in [PIN, CLOSE, COPY, FOLLOW_UP, TRANSLATE] {
+        for id in [PIN, CLOSE, COPY, INSERT, FOLLOW_UP, TRANSLATE] {
             let target = GetDlgItem(hwnd, id);
             if target.is_null() {
                 continue;
@@ -2310,6 +2401,7 @@ unsafe fn draw_button(state: &WindowState, button: &DRAWITEMSTRUCT) {
         PIN => PopupIcon::Pin,
         CLOSE => PopupIcon::Close,
         COPY => PopupIcon::Copy,
+        INSERT => PopupIcon::Insert,
         TRANSLATE => PopupIcon::Translate,
         FOLLOW_UP => {
             if composing {
@@ -2562,6 +2654,7 @@ mod tests {
             &Settings::default(),
             engine,
             None,
+            None,
         )
         .unwrap();
 
@@ -2639,6 +2732,7 @@ mod tests {
             Point::new(160.0, 80.0),
             &Settings::default(),
             engine,
+            None,
             None,
         )
         .unwrap();
@@ -2774,6 +2868,7 @@ mod tests {
             anchor,
             &settings,
             Arc::clone(&engine),
+            None,
             None,
         )
         .unwrap();

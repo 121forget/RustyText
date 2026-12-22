@@ -244,9 +244,9 @@ fn wide_null(text: &str) -> Vec<u16> {
         .collect()
 }
 
-fn json_filter() -> Vec<u16> {
+fn file_filter(parts: &[&str]) -> Vec<u16> {
     let mut filter = Vec::new();
-    for part in ["JSON 配置 (*.json)", "*.json", "所有文件 (*.*)", "*.*"] {
+    for part in parts {
         filter.extend(OsStr::new(part).encode_wide());
         filter.push(0);
     }
@@ -254,16 +254,36 @@ fn json_filter() -> Vec<u16> {
     filter
 }
 
-unsafe fn open_file_dialog(title: &str, default_name: Option<&str>, save: bool) -> Option<PathBuf> {
+const JSON_FILTER: &[&str] = &["JSON 配置 (*.json)", "*.json", "所有文件 (*.*)", "*.*"];
+const ICON_FILTER: &[&str] = &[
+    "图标文件 (*.ico)",
+    "*.ico",
+    "所有文件 (*.*)",
+    "*.*",
+];
+const ACTION_ICON_FILTER: &[&str] = &[
+    "按钮图标 (*.svg;*.png;*.ico)",
+    "*.svg;*.png;*.ico",
+    "所有文件 (*.*)",
+    "*.*",
+];
+
+unsafe fn open_file_dialog(
+    title: &str,
+    default_name: Option<&str>,
+    save: bool,
+    filter_parts: &[&str],
+    default_ext: &str,
+) -> Option<PathBuf> {
     let mut buffer = vec![0u16; 32768];
     if let Some(name) = default_name {
         for (slot, unit) in buffer.iter_mut().zip(name.encode_utf16()) {
             *slot = unit;
         }
     }
-    let filter = json_filter();
+    let filter = file_filter(filter_parts);
     let title_wide = wide_null(title);
-    let ext_wide = wide_null("json");
+    let ext_wide = wide_null(default_ext);
     let mut ofn: OPENFILENAMEW = std::mem::zeroed();
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
     ofn.hwndOwner = null_mut();
@@ -298,12 +318,22 @@ unsafe fn open_file_dialog(title: &str, default_name: Option<&str>, save: bool) 
 
 /// Native "open JSON" dialog. Returns `None` when the user cancels.
 pub fn pick_open_json(title: &str) -> Option<PathBuf> {
-    unsafe { open_file_dialog(title, None, false) }
+    unsafe { open_file_dialog(title, None, false, JSON_FILTER, "json") }
 }
 
 /// Native "save JSON" dialog. Returns `None` when the user cancels.
 pub fn pick_save_json(title: &str, default_name: &str) -> Option<PathBuf> {
-    unsafe { open_file_dialog(title, Some(default_name), true) }
+    unsafe { open_file_dialog(title, Some(default_name), true, JSON_FILTER, "json") }
+}
+
+/// Native "open icon" dialog. Returns `None` when the user cancels.
+pub fn pick_open_icon(title: &str) -> Option<PathBuf> {
+    unsafe { open_file_dialog(title, None, false, ICON_FILTER, "ico") }
+}
+
+/// Native "open action icon" dialog (SVG/PNG/ICO). Returns `None` on cancel.
+pub fn pick_open_action_icon(title: &str) -> Option<PathBuf> {
+    unsafe { open_file_dialog(title, None, false, ACTION_ICON_FILTER, "svg") }
 }
 
 /// Read a UTF-8 JSON document chosen by the user. Error strings omit contents.

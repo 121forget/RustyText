@@ -8,6 +8,7 @@ mod config_cell;
 mod credential_store;
 mod history;
 mod hooks;
+mod installed_apps;
 mod platform;
 mod result_popup;
 mod script;
@@ -31,7 +32,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustytext_core::config::{validate_config, CURRENT_SCHEMA_VERSION};
-use rustytext_core::model::{AppearanceMode, ConfigFile};
+use rustytext_core::model::{AppearanceMode, ConfigFile, Settings};
 use rustytext_core::stability::{self, SceneEvent};
 
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
@@ -48,12 +49,13 @@ use windows_sys::Win32::UI::Shell::{
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
     DispatchMessageW, FindWindowW, GetMessageW, GetSystemMetrics,
-    GetWindowThreadProcessId, IsIconic, LoadCursorW, LoadIconW,
+    GetWindowThreadProcessId, IsIconic, LoadCursorW, LoadIconW, LoadImageW,
     MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
     ShowWindow,
-    TranslateMessage, IDC_ARROW, IDI_APPLICATION, MB_ICONERROR, MB_OK, MSGF_MENU,
+    TranslateMessage, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, LR_LOADFROMFILE, MB_ICONERROR, MB_OK,
+    MSGF_MENU,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SW_RESTORE, SW_SHOWNORMAL,
     WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DRAWITEM, WM_ENTERIDLE, WM_LBUTTONUP,
     WM_MEASUREITEM, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER,
@@ -134,6 +136,35 @@ fn load_app_icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
     }
 }
 
+/// Resolve the tray icon: a user-selected `.ico` file when it exists and loads,
+/// otherwise the icon embedded in the executable. The boolean marks handles
+/// owned by us (loaded from file) and therefore requiring `DestroyIcon`.
+fn load_configured_app_icon(
+    settings: &Settings,
+) -> (windows_sys::Win32::UI::WindowsAndMessaging::HICON, bool) {
+    type HICON = windows_sys::Win32::UI::WindowsAndMessaging::HICON;
+    if !settings.app_icon_path.is_empty() {
+        let path = std::path::Path::new(&settings.app_icon_path);
+        if path.is_file() {
+            let name = wide(&settings.app_icon_path);
+            let loaded = unsafe {
+                LoadImageW(
+                    null_mut(),
+                    name.as_ptr(),
+                    IMAGE_ICON,
+                    0,
+                    0,
+                    LR_LOADFROMFILE,
+                )
+            };
+            if !loaded.is_null() {
+                return (loaded as HICON, true);
+            }
+        }
+    }
+    (load_app_icon(), false)
+}
+
 /// Files that carry user state across the rename. The diagnostic log is
 /// deliberately left behind so the new identity folder starts clean.
 const LEGACY_MIGRATED_FILES: [&str; 3] = ["config.json", "secrets.dat", "history.json"];
@@ -193,6 +224,8 @@ struct AppState {
     config_cell: Option<config_cell::ConfigCell>,
     tray_hwnd: isize,
     tray_icon: isize,
+    /// Handle of a user-supplied icon that must be destroyed on replacement.
+    custom_icon: Option<isize>,
     tray_added: bool,
     open_settings_requested: bool,
     settings_open: bool,
@@ -234,6 +267,7 @@ fn with_state<R>(f: impl FnOnce(&mut AppState) -> R) -> R {
                 config_cell: None,
                 tray_hwnd: 0,
                 tray_icon: 0,
+                custom_icon: None,
                 tray_added: false,
                 open_settings_requested: false,
                 settings_open: false,
@@ -463,11 +497,8 @@ impl Runtime {
     }
 }
 
-fn tray_tooltip(enabled: bool) -> String {
-    format!(
-        "{APP_NAME} {VERSION} - {}",
-        if enabled { "已启用" } else { "已暂停" }
-    )
+fn tray_tooltip() -> String {
+    APP_NAME.to_string()
 }
 
 fn set_notify_icon(state: &mut AppState, add: bool) -> bool {
@@ -478,7 +509,7 @@ fn set_notify_icon(state: &mut AppState, add: bool) -> bool {
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = WM_TRAY_CALLBACK;
     data.hIcon = state.tray_icon as windows_sys::Win32::UI::WindowsAndMessaging::HICON;
-    let tip = wide(&tray_tooltip(state.config.settings.enabled));
+    let tip = wide(&tray_tooltip());
     let copy_len = tip.len().saturating_sub(1).min(data.szTip.len() - 1);
     data.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
     let message = if add { NIM_ADD } else { NIM_DELETE };
@@ -498,9 +529,30 @@ fn refresh_tray_tip(state: &mut AppState) {
     data.hWnd = state.tray_hwnd as HWND;
     data.uID = 1;
     data.uFlags = NIF_TIP;
-    let tip = wide(&tray_tooltip(state.config.settings.enabled));
+    let tip = wide(&tray_tooltip());
     let copy_len = tip.len().saturating_sub(1).min(data.szTip.len() - 1);
     data.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+}
+
+/// Re-resolve and apply the tray icon after a settings save.
+fn refresh_tray_icon(state: &mut AppState) {
+    type HICON = windows_sys::Win32::UI::WindowsAndMessaging::HICON;
+    let (icon, owned) = load_configured_app_icon(&state.config.settings);
+    if let Some(old) = state.custom_icon.take() {
+        unsafe { DestroyIcon(old as HICON) };
+    }
+    state.tray_icon = icon as isize;
+    state.custom_icon = owned.then_some(icon as isize);
+    if !state.tray_added {
+        return;
+    }
+    let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = state.tray_hwnd as HWND;
+    data.uID = 1;
+    data.uFlags = NIF_ICON;
+    data.hIcon = icon;
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
 }
 
@@ -730,6 +782,8 @@ fn save_config_from_ui(mut config: ConfigFile) -> Result<(), String> {
             })?;
             let appearance_changed =
                 state.config.settings.appearance_mode != config.settings.appearance_mode;
+            let icon_changed =
+                state.config.settings.app_icon_path != config.settings.app_icon_path;
             state.config = config;
             let snapshot = Arc::new(state.config.clone());
             if let Some(cell) = state.config_cell.as_ref() {
@@ -761,6 +815,9 @@ fn save_config_from_ui(mut config: ConfigFile) -> Result<(), String> {
             }
             if appearance_changed {
                 refresh_native_appearance(state);
+            }
+            if icon_changed {
+                refresh_tray_icon(state);
             }
             refresh_tray_tip(state);
             let reloaded = state
@@ -805,6 +862,11 @@ fn request_exit() {
             data.uID = 1;
             unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
             state.tray_added = false;
+        }
+        if let Some(icon) = state.custom_icon.take() {
+            unsafe {
+                DestroyIcon(icon as windows_sys::Win32::UI::WindowsAndMessaging::HICON)
+            };
         }
         if state.scene_wts_registered {
             platform::session::unregister_session_notifications(state.tray_hwnd as HWND);
@@ -880,12 +942,14 @@ fn show_tray_menu(hwnd: HWND) {
         let settings = &state.config.settings;
         (settings.enabled, settings.fullscreen_power_saving, settings.appearance_mode)
     });
-    let appearance_items = APPEARANCE_COMMANDS.map(|(command, mode, label)| Item {
-        command,
-        label,
-        checked: mode == appearance,
+    let appearance_items = APPEARANCE_COMMANDS.map(|(command, mode, label)| {
+        let mut item = Item::command(command, label);
+        item.checked = mode == appearance;
+        item
     });
     let items = [
+        Item::header(concat!("RustyText v", env!("CARGO_PKG_VERSION"))),
+        Item::separator(),
         Item::command(CMD_OPEN_SETTINGS, "打开设置"),
         Item::command(CMD_TOGGLE_ENABLED, if enabled { "暂停划词" } else { "启用划词" }),
         Item::command(CMD_TOGGLE_FULLSCREEN_SAVING, if fullscreen_saving { "全屏节能：开（点击关闭）" } else { "全屏节能：关（点击开启）" }),
@@ -1167,6 +1231,14 @@ fn run_message_loop() -> i32 {
                     }
                 }
             });
+            // GPUI leaves platform working-set pages behind once its runtime
+            // returns. When we are really back in the tray loop (not chaining
+            // another settings window and not exiting), release them so idle
+            // memory returns to the tray baseline instead of staying at the
+            // post-settings residue.
+            if !with_state(|state| state.exiting || state.open_settings_requested) {
+                platform::trim_working_set();
+            }
             continue;
         }
 
@@ -1218,7 +1290,7 @@ fn run_message_loop() -> i32 {
                         .toolbar
                         .as_mut()
                         .expect("toolbar controller")
-                        .show_pending_prompt(&title, draft, request.trigger_pos);
+                        .show_pending_prompt(&title, draft, request.trigger_pos, request.source_window);
                 }
                 let item_count = request.entries.len();
                 let generation = request.generation;
@@ -1427,10 +1499,11 @@ fn run_background(mode: RunMode) -> i32 {
         }
     };
 
-    let icon = load_app_icon();
+    let (icon, owned) = with_state(|state| load_configured_app_icon(&state.config.settings));
     with_state(|state| {
         state.tray_hwnd = tray as isize;
         state.tray_icon = icon as isize;
+        state.custom_icon = owned.then_some(icon as isize);
     });
 
     let tray_ok = with_state(|state| set_notify_icon(state, true));

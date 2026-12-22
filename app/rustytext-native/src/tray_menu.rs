@@ -17,13 +17,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
 };
 
-use crate::theme::{colorref, DARK_SURFACE, DARK_TEXT};
+use crate::theme::{colorref, DARK_ACCENT, DARK_SURFACE, DARK_TEXT};
 
 #[derive(Clone, Copy)]
 pub(super) struct Item {
     pub command: u32,
     pub label: &'static str,
     pub checked: bool,
+    separator: bool,
+    header: bool,
 }
 
 impl Item {
@@ -32,11 +34,30 @@ impl Item {
             command,
             label,
             checked: false,
+            separator: false,
+            header: false,
         }
     }
 
     pub const fn separator() -> Self {
-        Self::command(0, "")
+        Self {
+            command: 0,
+            label: "",
+            checked: false,
+            separator: true,
+            header: false,
+        }
+    }
+
+    /// Non-interactive menu row, used for the version header.
+    pub const fn header(label: &'static str) -> Self {
+        Self {
+            command: 0,
+            label,
+            checked: false,
+            separator: false,
+            header: true,
+        }
     }
 }
 
@@ -49,6 +70,7 @@ struct DrawItem {
     text: Vec<u16>,
     checked: bool,
     separator: bool,
+    header: bool,
     font: HFONT,
     width: u32,
     scale: f64,
@@ -121,7 +143,8 @@ pub(super) fn show(hwnd: HWND, items: &[Item], dark: bool) -> u32 {
                 DrawItem {
                     text,
                     checked: item.checked,
-                    separator: item.command == 0,
+                    separator: item.separator,
+                    header: item.header,
                     font,
                     width: (size.cx + scaled(52, scale)) as u32,
                     scale,
@@ -282,10 +305,17 @@ unsafe fn draw_row(event: &DRAWITEMSTRUCT, item: &DrawItem) {
     }
     let prior_font = SelectObject(dc, item.font);
     let prior_background = SetBkMode(dc, TRANSPARENT as i32);
-    let prior_text = SetTextColor(dc, colorref(if item.dark { DARK_TEXT } else { 0x171717 }));
+    let text_color = if item.header {
+        if item.dark { DARK_ACCENT } else { 0x6b7280 }
+    } else if item.dark {
+        DARK_TEXT
+    } else {
+        0x171717
+    };
+    let prior_text = SetTextColor(dc, colorref(text_color));
     let flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
     let mut label = RECT {
-        left: row.left + pad(30),
+        left: row.left + pad(if item.header { 14 } else { 30 }),
         right: row.right - pad(10),
         ..row
     };

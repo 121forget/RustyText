@@ -421,6 +421,7 @@ pub fn builtin_text_result(action: &str, selection: &str) -> Option<String> {
         "constant_case" => Some(constant_case(selection)),
         "words" => Some(words(selection).join(" ")),
         "deburr" => Some(deburr(selection)),
+        "latex_to_omml" => Some(crate::latex::latex_to_omml(selection)),
         _ => None,
     }
 }
@@ -470,6 +471,8 @@ pub enum ActionPlan {
     /// URLs or paths to open through the shell in order (`open_urls`,
     /// `open_paths`, and searcher expansions).
     OpenTargets(Vec<String>),
+    /// Built-in text result to show in the existing result popup window.
+    Popup { text: String, copy_on_popup: bool },
 }
 
 /// Stable, log-safe reasons an action cannot be executed yet (or at all).
@@ -547,7 +550,17 @@ pub fn plan_rule_action(
     match decide_output(rule, &result) {
         OutputDecision::Preview(_) => Err(ActionPlanError::PreviewNotSupported),
         OutputDecision::Copy { text } => Ok(ActionPlan::CopyToClipboard(text)),
-        OutputDecision::Replace { .. } | OutputDecision::Popup { .. } | OutputDecision::None => {
+        OutputDecision::Popup { copy_on_popup } => Ok(ActionPlan::Popup {
+            text: result,
+            copy_on_popup,
+        }),
+        // The LaTeX → OMML converter defaults to the existing result window
+        // when the rule leaves both output mode and clipboard unset.
+        OutputDecision::None if action == "latex_to_omml" => Ok(ActionPlan::Popup {
+            text: result,
+            copy_on_popup: false,
+        }),
+        OutputDecision::Replace { .. } | OutputDecision::None => {
             Err(ActionPlanError::UnsupportedOutputMode)
         }
     }
@@ -686,6 +699,10 @@ mod tests {
             builtin_text_result("camel_case", "hello world").unwrap(),
             "helloWorld"
         );
+        let omml = builtin_text_result("latex_to_omml", r"$\frac{a}{b}$").unwrap();
+        assert!(omml.starts_with("<m:oMath"), "{omml}");
+        assert!(omml.contains("<m:f><m:num><m:r><m:t>a</m:t></m:r></m:num>"), "{omml}");
+        assert!(omml.ends_with("</m:oMath>"), "{omml}");
     }
 
     #[test]
@@ -843,12 +860,42 @@ mod tests {
             plan_rule_action(&trim, "  hi  ", "", &config),
             Err(ActionPlanError::UnsupportedOutputMode)
         );
+        trim.output_mode = Some(OutputMode::Popup);
+        assert_eq!(
+            plan_rule_action(&trim, "  hi  ", "", &config),
+            Ok(ActionPlan::Popup {
+                text: "hi".into(),
+                copy_on_popup: false,
+            })
+        );
+        trim.clipboard = Some(true);
+        assert_eq!(
+            plan_rule_action(&trim, "  hi  ", "", &config),
+            Ok(ActionPlan::Popup {
+                text: "hi".into(),
+                copy_on_popup: true,
+            })
+        );
         trim.output_mode = None;
+        trim.clipboard = None;
         trim.preview = Some(true);
         assert_eq!(
             plan_rule_action(&trim, "  hi  ", "", &config),
             Err(ActionPlanError::PreviewNotSupported)
         );
+
+        // latex_to_omml falls back to the result window when unconfigured.
+        let latex = rule("latex_to_omml");
+        match plan_rule_action(&latex, r"$\frac{a}{b}$", "", &config) {
+            Ok(ActionPlan::Popup {
+                text,
+                copy_on_popup: false,
+            }) => {
+                assert!(text.starts_with("<m:oMath"), "{text}");
+                assert!(text.ends_with("</m:oMath>"), "{text}");
+            }
+            other => panic!("unexpected plan: {other:?}"),
+        }
         assert_eq!(ActionPlanError::NothingToOpen.code(), "nothing_to_open");
     }
 }

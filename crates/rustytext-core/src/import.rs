@@ -24,7 +24,8 @@ use crate::constants::{
     TOOLBAR_ACTION_COUNT_MIN, TOOLBAR_ANIMATION_DURATION_MAX, TOOLBAR_ANIMATION_DURATION_MIN,
     TOOLBAR_AUTO_HIDE_DELAY_MAX, TOOLBAR_AUTO_HIDE_DELAY_MIN, TOOLBAR_CORNER_RADIUS_MAX,
     TOOLBAR_CORNER_RADIUS_MIN, TOOLBAR_OPACITY_MAX, TOOLBAR_OPACITY_MIN,
-    TOOLBAR_POSITION_OFFSET_MAX, TOOLBAR_POSITION_OFFSET_MIN,
+    TOOLBAR_POSITION_OFFSET_MAX, TOOLBAR_POSITION_OFFSET_MIN, TOOLBAR_SCALE_MAX,
+    TOOLBAR_SCALE_MIN,
 };
 use crate::matcher::{builtin_case, PROGRAMMING_CASES};
 use crate::model::{
@@ -143,7 +144,7 @@ const LEGACY_LANGUAGE_CODES: [(&str, &str); 10] = [
     ("arb", "ar"),
 ];
 
-const SUPPORTED_TEXT_ACTIONS: [&str; 17] = [
+const SUPPORTED_TEXT_ACTIONS: [&str; 18] = [
     "camel_case",
     "pascal_case",
     "lower_case",
@@ -160,6 +161,7 @@ const SUPPORTED_TEXT_ACTIONS: [&str; 17] = [
     "deburr",
     "escape",
     "unescape",
+    "latex_to_omml",
     "copy",
 ];
 
@@ -221,7 +223,8 @@ fn rule_support(config: &ConfigFile, rule: &Rule, case_converted: bool) -> (Impo
             OutputMode::Replace => {
                 reasons.push("输出方式 replace（替换选区）暂未实现，规则已保留".into())
             }
-            OutputMode::Popup => reasons.push("输出方式 popup 暂未实现，规则已保留".into()),
+            // Popup results are shown in the existing result window.
+            OutputMode::Popup => {}
         }
     }
 
@@ -1157,15 +1160,47 @@ fn map_legacy_settings(
                     );
                 }
             }
+            "appIconPath" => {
+                if let Some(path) = value.as_str() {
+                    if path.len() <= 4096 && path.to_ascii_lowercase().ends_with(".ico") {
+                        config.settings.app_icon_path = path.to_string();
+                        item(
+                            items,
+                            "settings.appIconPath",
+                            "应用图标",
+                            ImportStatus::Supported,
+                            "已导入".to_string(),
+                        );
+                    } else {
+                        item(
+                            items,
+                            "settings.appIconPath",
+                            "应用图标",
+                            ImportStatus::Converted,
+                            "仅支持 .ico 路径，已忽略".to_string(),
+                        );
+                    }
+                } else {
+                    item(
+                        items,
+                        "settings.appIconPath",
+                        "应用图标",
+                        ImportStatus::Converted,
+                        "非字符串已忽略",
+                    );
+                }
+            }
             "toolbarSize" => {
                 let parsed = match value.as_str() {
-                    Some("small") => Some(ToolbarSize::Small),
-                    Some("medium") => Some(ToolbarSize::Medium),
-                    Some("large") => Some(ToolbarSize::Large),
+                    Some("small") => Some((ToolbarSize::Small, 88)),
+                    Some("medium") => Some((ToolbarSize::Medium, 100)),
+                    Some("large") => Some((ToolbarSize::Large, 112)),
                     _ => None,
                 };
                 let supported = parsed.is_some();
-                config.settings.toolbar_size = parsed.unwrap_or_default();
+                let (preset, scale) = parsed.unwrap_or((ToolbarSize::default(), 100));
+                config.settings.toolbar_size = preset;
+                config.settings.toolbar_scale = scale;
                 item(
                     items,
                     "settings.toolbarSize",
@@ -1181,6 +1216,35 @@ fn map_legacy_settings(
                         "未知大小，保持默认 medium".to_string()
                     },
                 );
+            }
+            "toolbarScale" => {
+                if let Some(v) = take_i64(value) {
+                    let clamped = v.clamp(TOOLBAR_SCALE_MIN, TOOLBAR_SCALE_MAX);
+                    config.settings.toolbar_scale = clamped;
+                    item(
+                        items,
+                        "settings.toolbarScale",
+                        "工具栏缩放比例",
+                        if clamped == v {
+                            ImportStatus::Supported
+                        } else {
+                            ImportStatus::Converted
+                        },
+                        if clamped == v {
+                            "已导入".to_string()
+                        } else {
+                            format!("{v} 已限制到 {clamped}")
+                        },
+                    );
+                } else {
+                    item(
+                        items,
+                        "settings.toolbarScale",
+                        "工具栏缩放比例",
+                        ImportStatus::Converted,
+                        "非数值已忽略",
+                    );
+                }
             }
             "toolbarOpacity" => {
                 if let Some(v) = take_i64(value) {
@@ -1687,6 +1751,7 @@ mod tests {
         assert_eq!(cfg.settings.toolbar_position_offset_x, 120);
         assert_eq!(cfg.settings.toolbar_position_offset_y, -30);
         assert_eq!(cfg.settings.toolbar_size, ToolbarSize::Large);
+        assert_eq!(cfg.settings.toolbar_scale, 112);
         assert_eq!(cfg.settings.toolbar_corner_radius, 12);
         assert_eq!(cfg.settings.toolbar_opacity, 80);
         assert_eq!(cfg.settings.toolbar_animation, ToolbarAnimation::Fade);

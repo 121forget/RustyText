@@ -38,11 +38,15 @@ use self::updates::{UpdateCheck, RELEASES_URL, REPOSITORY_URL};
 
 use rustytext_core::ai::{is_builtin_service, resolve_provider, ProviderError, BUILTIN_SERVICES};
 use rustytext_core::config::{export_config_json, validate_config, ValidationIssue};
-use rustytext_core::constants::{UNIFIED_CORNER_RADIUS_MAX, UNIFIED_CORNER_RADIUS_MIN};
+use rustytext_core::constants::{
+    POPUP_CORNER_RADIUS_MAX, POPUP_OPACITY_MAX, POPUP_OPACITY_MIN, SETTINGS_CORNER_RADIUS_MAX,
+    SETTINGS_CORNER_RADIUS_MIN, TOOLBAR_CORNER_RADIUS_MAX, TOOLBAR_OPACITY_MAX, TOOLBAR_OPACITY_MIN,
+    TOOLBAR_SCALE_MAX, TOOLBAR_SCALE_MIN, UNIFIED_CORNER_RADIUS_MAX, UNIFIED_CORNER_RADIUS_MIN,
+};
 use rustytext_core::import::{import_detailed, DetailedImportReport, ImportStatus};
 use rustytext_core::model::{
     AppearanceMode, ConfigFile, ExecutionMode, Rule, Settings, ThinkingEffort, ThinkingMode,
-    ToolbarAnimation, ToolbarPosition, ToolbarSize, NATURAL_CASES,
+    ToolbarAnimation, ToolbarPosition, NATURAL_CASES,
 };
 
 use settings_model::{
@@ -83,6 +87,39 @@ fn brand_icon() -> Arc<Image> {
             include_bytes!("../assets/app.ico").to_vec(),
         ))
     }))
+}
+
+/// Render a built-in tinted vector icon or a user-uploaded image at `size`.
+fn icon_source_element(
+    source: crate::action_icons::IconSource<'_>,
+    size: f32,
+    color: u32,
+) -> AnyElement {
+    use crate::action_icons::{ActionIcon, IconSource};
+    match source {
+        IconSource::Builtin(icon) => svg()
+            .data(icon.bytes())
+            .size(px(size))
+            .flex_shrink_0()
+            .text_color(rgb(color))
+            .into_any_element(),
+        IconSource::Custom(path) => {
+            if std::path::Path::new(path).is_file() {
+                img(std::path::PathBuf::from(path))
+                    .size(px(size))
+                    .flex_shrink_0()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            } else {
+                svg()
+                    .data(ActionIcon::Info.bytes())
+                    .size(px(size))
+                    .flex_shrink_0()
+                    .text_color(rgb(color))
+                    .into_any_element()
+            }
+        }
+    }
 }
 
 /// Sidebar sections: recognitions/actions are split into two groups, and all
@@ -187,6 +224,11 @@ struct SettingsView {
     appearance_picker: Option<AppearancePicker>,
     /// Slider states for appearance settings, keyed by setting id.
     sliders: HashMap<&'static str, Entity<SliderState>>,
+    /// Installed applications discovered on demand for the blacklist picker.
+    installed_apps: Option<Vec<crate::installed_apps::InstalledApp>>,
+    installed_app_open: bool,
+    installed_app_filter: Entity<InputState>,
+    installed_app_page: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -279,7 +321,6 @@ enum ModelCatalog {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AppearancePicker {
     ActionCount,
-    ToolbarSize,
     ToolbarPosition,
     Animation,
 }
@@ -375,6 +416,11 @@ impl SettingsView {
             capture: None,
             appearance_picker: None,
             sliders: HashMap::new(),
+            installed_apps: None,
+            installed_app_open: false,
+            installed_app_filter: cx
+                .new(|cx| InputState::new(window, cx).placeholder("搜索应用名称")),
+            installed_app_page: 0,
         };
         view.apply_appearance(window, cx);
         cx.observe_window_appearance(window, |view, window, cx| {
@@ -410,13 +456,16 @@ impl SettingsView {
     }
 
     fn apply_corner_radius(&mut self, cx: &mut Context<Self>) {
-        let radius = self
-            .draft
-            .settings
-            .active_unified_corner_radius()
-            .map(|r| px(r as f32));
-        self.palette.unified_radius = radius;
-        palette::set_kit_corner_radius(cx, radius);
+        // Unified radius wins when enabled; otherwise the settings window uses
+        // its own radius while toolbar/popup keep their independent values.
+        let radius = px(
+            self.draft
+                .settings
+                .effective_settings_corner_radius()
+                .max(0) as f32,
+        );
+        self.palette.surface_radius = Some(radius);
+        palette::set_kit_corner_radius(cx, Some(radius));
     }
 
     fn preview_appearance(
@@ -443,6 +492,14 @@ impl SettingsView {
             cx.subscribe(&self.prompt_model_filter, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.prompt_model_page = 0;
+                    cx.notify();
+                }
+            }),
+        );
+        self.subs.push(
+            cx.subscribe(&self.installed_app_filter, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.installed_app_page = 0;
                     cx.notify();
                 }
             }),
@@ -534,6 +591,13 @@ impl SettingsView {
                 settings.unified_corner_radius as f32,
             ),
             (
+                "appearance.settings_corner_radius",
+                SETTINGS_CORNER_RADIUS_MIN as f32,
+                SETTINGS_CORNER_RADIUS_MAX as f32,
+                1.0,
+                settings.settings_corner_radius as f32,
+            ),
+            (
                 "toolbar.offset_x",
                 -200.0,
                 200.0,
@@ -556,10 +620,17 @@ impl SettingsView {
             ),
             (
                 "toolbar.opacity",
-                50.0,
-                100.0,
+                TOOLBAR_OPACITY_MIN as f32,
+                TOOLBAR_OPACITY_MAX as f32,
                 5.0,
                 settings.toolbar_opacity as f32,
+            ),
+            (
+                "toolbar.size",
+                TOOLBAR_SCALE_MIN as f32,
+                TOOLBAR_SCALE_MAX as f32,
+                5.0,
+                settings.toolbar_scale as f32,
             ),
             (
                 "toolbar.animation_duration",
@@ -578,14 +649,14 @@ impl SettingsView {
             (
                 "popup.corner_radius",
                 0.0,
-                18.0,
+                POPUP_CORNER_RADIUS_MAX as f32,
                 1.0,
                 settings.popup_corner_radius as f32,
             ),
             (
                 "popup.opacity",
-                80.0,
-                100.0,
+                POPUP_OPACITY_MIN as f32,
+                POPUP_OPACITY_MAX as f32,
                 5.0,
                 settings.popup_opacity as f32,
             ),
@@ -614,7 +685,9 @@ impl SettingsView {
                     if let SliderEvent::Change(value) = event {
                         let value = value.end().round() as i64;
                         apply_slider_value(&mut this.draft.settings, key, value);
-                        if key == "appearance.unified_corner_radius" {
+                        if key == "appearance.unified_corner_radius"
+                            || key == "appearance.settings_corner_radius"
+                        {
                             this.apply_corner_radius(cx);
                         }
                         this.issues.clear();
@@ -1097,7 +1170,7 @@ impl SettingsView {
             .py_4()
             .px_3()
             .rounded_md()
-            .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+            .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
             .bg(rgb(palette.surface))
             .border_1()
             .border_color(rgb(if has_candidate {
@@ -1148,7 +1221,7 @@ impl SettingsView {
                     .px_3()
                     .py_1()
                     .rounded_md()
-                    .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+                    .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
                     .border_1()
                     .border_color(rgb(palette.track_off))
                     .bg(rgb(palette.bg))
@@ -1179,7 +1252,7 @@ impl SettingsView {
                 .mt_1()
                 .p_3()
                 .rounded_lg()
-                .when_some(palette.unified_radius, |el, radius| el.rounded(radius))
+                .when_some(palette.surface_radius, |el, radius| el.rounded(radius))
                 .bg(rgb(palette.accent_soft))
                 .border_1()
                 .border_color(Theme::global(cx).border)
@@ -1336,6 +1409,114 @@ impl SettingsView {
         cx.notify();
     }
 
+    // -- application icon / installed applications --------------------------
+
+    fn pick_app_icon(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = crate::credential_store::pick_open_icon("选择应用图标（.ico）") else {
+            return;
+        };
+        let selected = path.to_string_lossy().into_owned();
+        if selected.len() > 4096 || !selected.to_ascii_lowercase().ends_with(".ico") {
+            self.banner = Some(Banner::err("仅支持路径长度不超过 4096 的 .ico 图标文件"));
+            cx.notify();
+            return;
+        }
+        self.draft.settings.app_icon_path = selected.clone();
+        self.banner = Some(Banner::ok(format!(
+            "已选择图标：{selected}；保存后应用到托盘图标"
+        )));
+        cx.notify();
+    }
+
+    fn clear_app_icon(&mut self, cx: &mut Context<Self>) {
+        self.draft.settings.app_icon_path.clear();
+        self.banner = Some(Banner::ok("已恢复默认应用图标，保存后生效"));
+        cx.notify();
+    }
+
+    fn custom_icon_id_from_dialog(title: &str) -> Result<String, String> {
+        let Some(path) = crate::credential_store::pick_open_action_icon(title) else {
+            return Err(String::new());
+        };
+        let selected = path.to_string_lossy().into_owned();
+        let id = rustytext_core::constants::custom_icon_id(&selected);
+        rustytext_core::constants::validate_icon_id(&id).map(|_| id)
+    }
+
+    fn pick_custom_action_icon(&mut self, name: &str, index: usize, cx: &mut Context<Self>) {
+        let id = match Self::custom_icon_id_from_dialog("选择按钮图标") {
+            Ok(id) => id,
+            Err(message) if message.is_empty() => return,
+            Err(message) => {
+                self.banner = Some(Banner::err(format!("无法使用该图标：{message}")));
+                cx.notify();
+                return;
+            }
+        };
+        self.mutate_rule(name, index, |rule| {
+            rule.icon = Some(id);
+        });
+        self.icon_picker = None;
+        self.banner = Some(Banner::ok(
+            "已选择自定义图标；保存后应用到对应按钮",
+        ));
+        cx.notify();
+    }
+
+    fn pick_custom_prompt_icon(&mut self, index: usize, cx: &mut Context<Self>) {
+        let id = match Self::custom_icon_id_from_dialog("选择按钮图标") {
+            Ok(id) => id,
+            Err(message) if message.is_empty() => return,
+            Err(message) => {
+                self.banner = Some(Banner::err(format!("无法使用该图标：{message}")));
+                cx.notify();
+                return;
+            }
+        };
+        if let Some(prompt) = self.draft.prompts.get_mut(index) {
+            prompt.icon = Some(id);
+            self.issues.clear();
+            self.prompt_picker = None;
+            self.banner = Some(Banner::ok(
+                "已选择自定义图标；保存后应用到对应按钮",
+            ));
+        }
+        cx.notify();
+    }
+
+    fn toggle_installed_apps(&mut self, cx: &mut Context<Self>) {
+        if self.installed_apps.is_none() {
+            self.installed_apps = Some(crate::installed_apps::installed_apps());
+        }
+        self.installed_app_page = 0;
+        self.installed_app_open = !self.installed_app_open;
+        cx.notify();
+    }
+
+    fn add_installed_app(
+        &mut self,
+        name: &str,
+        rule: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.installed_app_open = false;
+        let mut rules = self.draft.settings.blacklist.clone();
+        if rules.iter().any(|item| item.eq_ignore_ascii_case(&rule)) {
+            self.banner = Some(Banner::ok(format!("{name} 已在黑名单中")));
+            cx.notify();
+            return;
+        }
+        rules.push(rule);
+        let joined = rules.join("; ");
+        self.on_field_change("general.blacklist", joined.clone(), cx);
+        if let Some(input) = self.inputs.get("general.blacklist") {
+            input.update(cx, |state, cx| state.set_value(joined, window, cx));
+        }
+        self.banner = Some(Banner::ok(format!("已添加 {name} 到黑名单，保存后生效")));
+        cx.notify();
+    }
+
     fn apply_import_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(preview) = self.import_preview.as_ref() else {
             return;
@@ -1443,12 +1624,26 @@ impl SettingsView {
             .child(settings_divider(palette))
             .child(self.history_entries(cx));
 
-        let card_blacklist = card(palette, Theme::global(cx))
+        let mut card_blacklist = card(palette, Theme::global(cx))
             .child(section_title(palette, "黑名单"))
             .child(self.field_block("general.blacklist"))
             .child(self.hint(
                 "应用黑名单使用路径通配符（* / ?，大小写不敏感），在取词前过滤；网站黑名单暂未接入前台 URL 获取。",
-            ));
+            ))
+            .child(
+                button_with_icon(
+                    palette,
+                    "pick-installed-app",
+                    AppIcon::Plus,
+                    "选择已安装应用…",
+                    false,
+                )
+                .self_start()
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_installed_apps(cx))),
+            );
+        if self.installed_app_open {
+            card_blacklist = card_blacklist.child(self.installed_apps_panel(cx));
+        }
 
         div()
             .flex()
@@ -1613,18 +1808,14 @@ impl SettingsView {
         toolbar_card =
             toolbar_card
                 .child(appearance_divider(palette))
-                .child(self.appearance_select(
-                    "appearance-toolbar-size",
+                .child(self.slider_row(
+                    "toolbar.size",
                     "工具栏大小",
-                    None,
-                    toolbar_size_label(s.toolbar_size).to_string(),
-                    AppearancePicker::ToolbarSize,
-                    cx,
+                    format!("{}%", s.toolbar_scale),
+                    Some("按缩放比例连续调节工具栏尺寸，100% 为默认大小"),
+                    &["60%", "100%", "200%"],
+                    false,
                 ));
-        if open == Some(AppearancePicker::ToolbarSize) {
-            toolbar_card =
-                toolbar_card.child(self.appearance_picker_panel(AppearancePicker::ToolbarSize, cx));
-        }
         toolbar_card =
             toolbar_card
                 .child(appearance_divider(palette))
@@ -1678,7 +1869,7 @@ impl SettingsView {
                 "透明度",
                 format!("{}%", s.toolbar_opacity),
                 Some("调整工具栏背景透明度，数值越低越透明"),
-                &["50%", "75%", "100%"],
+                &["10%", "55%", "100%"],
                 false,
             ))
             .child(appearance_divider(palette))
@@ -1744,6 +1935,48 @@ impl SettingsView {
                 "工具栏大小、圆角半径、透明度与位置在保存后立即生效；出现动画参数当前版本仅保存。",
             ));
 
+        let app_icon_card = card(palette, Theme::global(cx))
+            .child(section_title(palette, "应用图标"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(palette.text))
+                    .child(if s.app_icon_path.is_empty() {
+                        "默认（内置图标）".to_string()
+                    } else {
+                        s.app_icon_path.clone()
+                    }),
+            )
+            .child(self.hint(
+                "选择本地 ICO 图标作为托盘图标；保存后立即生效。恢复默认会重新使用内置图标。",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .self_start()
+                    .child(
+                        button_with_icon(
+                            palette,
+                            "pick-app-icon",
+                            AppIcon::FolderOpen,
+                            "选择 ICO 图标…",
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.pick_app_icon(cx))),
+                    )
+                    .child(
+                        button(palette, "clear-app-icon", "恢复默认", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if !this.draft.settings.app_icon_path.is_empty() {
+                                    this.clear_app_icon(cx);
+                                }
+                            }),
+                        ),
+                    ),
+            );
+
         let popup_card = card(palette, Theme::global(cx))
             .child(section_title(palette, "弹窗设置"))
             .child(self.slider_row(
@@ -1755,7 +1988,7 @@ impl SettingsView {
                 } else {
                     "调整弹窗圆角大小，单位为像素"
                 }),
-                &["0px", "6px", "12px", "18px"],
+                &["0px", "8px", "16px", "24px"],
                 s.use_unified_corner_radius,
             ))
             .child(appearance_divider(palette))
@@ -1764,7 +1997,7 @@ impl SettingsView {
                 "透明度",
                 format!("{}%", s.popup_opacity),
                 Some("调整弹窗背景透明度，数值越低越透明"),
-                &["80%", "90%", "100%"],
+                &["10%", "55%", "100%"],
                 false,
             ))
             .child(appearance_divider(palette))
@@ -1785,7 +2018,7 @@ impl SettingsView {
                 ToggleTarget::PopupLineWrapping,
                 cx,
             ))
-            .child(self.hint("AI 对话与翻译会打开结果弹窗，应用圆角、透明度和字号设置；内置文本处理和脚本的弹窗输出暂不支持。"));
+            .child(self.hint("AI 对话、翻译与内置文本处理的结果会打开结果弹窗，应用圆角、透明度和字号设置；脚本的弹窗输出暂不支持。"));
 
         div()
             .flex()
@@ -1793,6 +2026,7 @@ impl SettingsView {
             .gap_4()
             .child(self.appearance_mode_card(cx))
             .child(toolbar_card)
+            .child(app_icon_card)
             .child(popup_card)
             .into_any_element()
     }
@@ -1833,15 +2067,32 @@ impl SettingsView {
                 ToggleTarget::UnifiedCornerRadius,
                 cx,
             ))
+            .child(appearance_divider(palette))
+            .child(self.slider_row(
+                "appearance.settings_corner_radius",
+                "设置界面圆角",
+                format!(
+                    "{}px",
+                    self.draft.settings.effective_settings_corner_radius()
+                ),
+                Some(if self.draft.settings.use_unified_corner_radius {
+                    "当前使用统一圆角；关闭后可单独调整"
+                } else {
+                    "调整设置窗口卡片与控件圆角，单位为像素"
+                }),
+                &["0px", "8px", "16px", "24px"],
+                self.draft.settings.use_unified_corner_radius,
+            ))
             .when(self.draft.settings.use_unified_corner_radius, |card| {
-                card.child(self.slider_row(
-                    "appearance.unified_corner_radius",
-                    "统一圆角半径",
-                    format!("{}px", self.draft.settings.unified_corner_radius),
-                    Some("0px 为直角；较小的控件保留比例，开关和状态点保留原有形状。"),
-                    &["0px", "6px", "12px", "18px"],
-                    false,
-                ))
+                card.child(appearance_divider(palette))
+                    .child(self.slider_row(
+                        "appearance.unified_corner_radius",
+                        "统一圆角半径",
+                        format!("{}px", self.draft.settings.unified_corner_radius),
+                        Some("同时应用于设置界面、工具栏与弹窗；0px 为直角。"),
+                        &["0px", "8px", "16px", "24px"],
+                        false,
+                    ))
             })
     }
 
@@ -2020,22 +2271,6 @@ impl SettingsView {
                     ));
                 }
             }
-            AppearancePicker::ToolbarSize => {
-                for (code, size, label) in [
-                    ("small", ToolbarSize::Small, "小"),
-                    ("medium", ToolbarSize::Medium, "中"),
-                    ("large", ToolbarSize::Large, "大"),
-                ] {
-                    row = row.child(self.appearance_option(
-                        kind,
-                        code.to_string(),
-                        label,
-                        s.toolbar_size == size,
-                        96.0,
-                        cx,
-                    ));
-                }
-            }
             AppearancePicker::ToolbarPosition => {
                 for (code, position, label) in [
                     ("top", ToolbarPosition::Top, "上"),
@@ -2076,7 +2311,7 @@ impl SettingsView {
             .w_full()
             .p_3()
             .rounded_md()
-            .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+            .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
             .bg(rgb(palette.inset))
             .border_1()
             .border_color(inset_panel_border(
@@ -2093,13 +2328,114 @@ impl SettingsView {
                     .text_color(rgb(palette.muted))
                     .child(match kind {
                         AppearancePicker::ActionCount => "选择最大动作数量",
-                        AppearancePicker::ToolbarSize => "选择工具栏大小",
                         AppearancePicker::ToolbarPosition => "选择出现位置",
                         AppearancePicker::Animation => "选择出现动画",
                     }),
             )
             .child(row)
             .into_any_element()
+    }
+
+    /// Inline picker listing installed desktop applications. Selecting a row
+    /// appends a wildcard rule for its executable to the blacklist field.
+    fn installed_apps_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = self.palette;
+        let query = self
+            .installed_app_filter
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let apps = self.installed_apps.as_deref().unwrap_or(&[]);
+        let filtered: Vec<_> = apps
+            .iter()
+            .filter(|app| {
+                query.is_empty()
+                    || app.name.to_ascii_lowercase().contains(&query)
+                    || app.exe_name.to_ascii_lowercase().contains(&query)
+            })
+            .collect();
+        const PAGE_SIZE: usize = 8;
+        let pages = filtered.len().div_ceil(PAGE_SIZE).max(1);
+        let page = self.installed_app_page.min(pages - 1);
+        let start = page * PAGE_SIZE;
+        let end = (start + PAGE_SIZE).min(filtered.len());
+
+        let mut panel = div()
+            .w_full()
+            .p_3()
+            .rounded_md()
+            .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
+            .bg(rgb(palette.inset))
+            .border_1()
+            .border_color(inset_panel_border(
+                Theme::global(cx),
+                Some(rgb(palette.border).into()),
+            ))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Input::new(&self.installed_app_filter).w_full());
+        if filtered.is_empty() {
+            panel = panel.child(self.hint(
+                "没有匹配的应用；可更换关键词，或直接在上方输入框手动填写通配符规则。",
+            ));
+        }
+        for (index, app) in filtered[start..end].iter().enumerate() {
+            let name = app.name.clone();
+            let rule = app.blacklist_rule();
+            panel = panel.child(
+                button(
+                    palette,
+                    format!("installed-app-{index}"),
+                    format!("{} · {}", app.name, app.exe_name),
+                    false,
+                )
+                .w_full()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.add_installed_app(&name, rule.clone(), window, cx);
+                })),
+            );
+        }
+        if pages > 1 {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        button(palette, "installed-app-prev", "上一页", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if this.installed_app_page > 0 {
+                                    this.installed_app_page -= 1;
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(format!("{}/{}", page + 1, pages)),
+                    )
+                    .child(
+                        button(palette, "installed-app-next", "下一页", false).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if this.installed_app_page + 1 < pages {
+                                    this.installed_app_page += 1;
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    ),
+            );
+        }
+        panel.into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2444,7 +2780,7 @@ impl SettingsView {
             .w_full()
             .p_3()
             .rounded_md()
-            .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+            .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
             .bg(rgb(palette.inset))
             .border_1()
             .border_color(inset_panel_border(
@@ -2473,7 +2809,7 @@ impl SettingsView {
                             .w(px(32.0))
                             .h(px(32.0))
                             .rounded_md()
-                            .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+                            .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
                             .bg(rgb(palette.surface))
                             .border_1()
                             .border_color(rgb(palette.track_off))
@@ -2481,19 +2817,11 @@ impl SettingsView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(
-                                gpui_kit::svg()
-                                    .data(
-                                        crate::action_icons::configured_icon_for_rule(
-                                            &self.draft,
-                                            rule,
-                                        )
-                                        .bytes(),
-                                    )
-                                    .size(px(18.0))
-                                    .flex_shrink_0()
-                                    .text_color(rgb(palette.text)),
-                            )
+                            .child(icon_source_element(
+                                crate::action_icons::configured_icon_source(&self.draft, rule),
+                                18.0,
+                                palette.text,
+                            ))
                             .on_click(cx.listener({
                                 let name = name.to_string();
                                 move |this, _, _, cx| {
@@ -2680,7 +3008,7 @@ impl SettingsView {
                                     match rule.output_mode {
                                         None => "默认",
                                         Some(rustytext_core::model::OutputMode::Popup) => {
-                                            "popup（暂不支持）"
+                                            "popup（结果弹窗）"
                                         }
                                         Some(rustytext_core::model::OutputMode::Replace) => {
                                             "replace（暂不支持）"
@@ -2773,7 +3101,7 @@ impl SettingsView {
             .px_2()
             .py_1()
             .rounded_md()
-            .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+            .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
             .cursor_pointer()
             .flex()
             .flex_row()
@@ -2835,20 +3163,29 @@ impl SettingsView {
 
     /// Inline picker for the vector icon bound to one rule.
     fn icon_picker_panel(&self, name: &str, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        use crate::action_icons::IconSource;
+
         let palette = self.palette;
-        let current = self
+        let current_source = self
             .draft
             .shortcuts
             .get(name)
             .and_then(|section| section.rules.get(index))
-            .map(|rule| crate::action_icons::configured_icon_for_rule(&self.draft, rule))
-            .unwrap_or(crate::action_icons::ActionIcon::Info);
+            .map(|rule| crate::action_icons::configured_icon_source(&self.draft, rule));
+        let current_builtin = match current_source {
+            Some(IconSource::Builtin(icon)) => Some(icon),
+            _ => None,
+        };
+        let current_custom = match current_source {
+            Some(IconSource::Custom(path)) => Some(path.to_string()),
+            _ => None,
+        };
 
         let mut panel = div()
             .w_full()
             .p_3()
             .rounded_md()
-            .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+            .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
             .bg(rgb(palette.surface))
             .border_1()
             .border_color(inset_panel_border(Theme::global(cx), None))
@@ -2865,7 +3202,7 @@ impl SettingsView {
 
         let mut row = div().w_full().flex().flex_row().flex_wrap().gap_2();
         for icon in crate::action_icons::ActionIcon::ALL {
-            let selected = *icon == current;
+            let selected = current_builtin == Some(*icon);
             let icon_id = icon.id();
             row = row.child(
                 div()
@@ -2873,7 +3210,7 @@ impl SettingsView {
                     .w(px(92.0))
                     .h(px(64.0))
                     .rounded_md()
-                    .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+                    .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
                     .bg(rgb(if selected {
                         palette.accent_soft
                     } else {
@@ -2918,7 +3255,64 @@ impl SettingsView {
                     })),
             );
         }
-        panel = panel.child(row);
+
+        let custom_selected = current_custom.is_some();
+        let custom_preview = match current_custom.as_deref() {
+            Some(path) => icon_source_element(IconSource::Custom(path), 22.0, palette.text),
+            None => AppIcon::Plus
+                .svg(22.0, rgb(palette.muted))
+                .into_any_element(),
+        };
+        row = row.child(
+            div()
+                .id(format!("icon-pick-{name}-{index}-custom"))
+                .w(px(92.0))
+                .h(px(64.0))
+                .rounded_md()
+                .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
+                .bg(rgb(if custom_selected {
+                    palette.accent_soft
+                } else {
+                    palette.surface
+                }))
+                .border_1()
+                .border_color(rgb(if custom_selected {
+                    palette.accent
+                } else {
+                    palette.track_off
+                }))
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .child(custom_preview)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child(if custom_selected {
+                            "自定义图标"
+                        } else {
+                            "上传图标"
+                        }),
+                )
+                .on_click(cx.listener({
+                    let name = name.to_string();
+                    move |this, _, _, cx| {
+                        this.pick_custom_action_icon(&name, index, cx);
+                    }
+                })),
+        );
+        panel = panel
+            .child(row)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child("上传图标支持 SVG、PNG、ICO 格式"),
+            );
         panel.into_any_element()
     }
 
@@ -2947,7 +3341,7 @@ impl SettingsView {
             .w_full()
             .p_3()
             .rounded_md()
-            .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+            .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
             .bg(rgb(palette.surface))
             .border_1()
             .border_color(inset_panel_border(Theme::global(cx), None))
@@ -3239,7 +3633,7 @@ impl SettingsView {
                 .pl_2()
                 .py_1()
                 .rounded_md()
-                .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+                .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
                 .hover(|row| row.bg(rgb(palette.accent_soft)))
                 .when(active, |row| {
                     row.bg(rgb(palette.accent_soft))
@@ -3379,7 +3773,7 @@ impl SettingsView {
         let mut more = div()
             .w_full()
             .rounded_md()
-            .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+            .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
             .border_1()
             .border_color(inset_panel_border(
                 Theme::global(cx),
@@ -3396,7 +3790,7 @@ impl SettingsView {
                     .items_center()
                     .justify_between()
                     .rounded_md()
-                    .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+                    .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
                     .px_3()
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(palette.accent_soft)))
@@ -3472,13 +3866,17 @@ impl SettingsView {
 
     fn prompt_name(&self, index: usize, cx: &mut Context<Self>) -> Div {
         let palette = self.palette;
-        use crate::action_icons::ActionIcon;
+        use crate::action_icons::{ActionIcon, IconSource};
         let key = format!("prompt:{index}:id");
-        let icon = self.draft.prompts[index]
-            .icon
-            .as_deref()
-            .map(ActionIcon::from_id)
-            .unwrap_or(ActionIcon::Ai);
+        let source = crate::action_icons::prompt_icon_source(&self.draft.prompts[index]);
+        let current_builtin = match source {
+            IconSource::Builtin(icon) => Some(icon),
+            IconSource::Custom(_) => None,
+        };
+        let custom_path = match source {
+            IconSource::Custom(path) => Some(path.to_string()),
+            IconSource::Builtin(_) => None,
+        };
         let icon_control = |id: String, icon: ActionIcon, selected: bool| {
             button_base(palette, id, selected)
                 .flex_shrink_0()
@@ -3497,15 +3895,38 @@ impl SettingsView {
                 )
                 .child(icon.label())
         };
-        let mut row = div().flex().items_center().gap_2().child(
-            icon_control("prompt-icon-picker".into(), icon, false).on_click(cx.listener(
-                |this, _, _, cx| {
+        let main_control = if let Some(path) = &custom_path {
+            button_base(palette, "prompt-icon-picker", false)
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(icon_source_element(
+                    IconSource::Custom(path.as_str()),
+                    16.0,
+                    palette.text_soft,
+                ))
+                .child("自定义")
+                .on_click(cx.listener(|this, _, _, cx| {
                     this.prompt_picker = (this.prompt_picker != Some(PromptPicker::Icon))
                         .then_some(PromptPicker::Icon);
                     cx.notify();
-                },
-            )),
-        );
+                }))
+                .into_any_element()
+        } else {
+            icon_control(
+                "prompt-icon-picker".into(),
+                current_builtin.unwrap_or(ActionIcon::Ai),
+                false,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.prompt_picker = (this.prompt_picker != Some(PromptPicker::Icon))
+                    .then_some(PromptPicker::Icon);
+                cx.notify();
+            }))
+            .into_any_element()
+        };
+        let mut row = div().flex().items_center().gap_2().child(main_control);
         if let Some(input) = self.inputs.get(&key) {
             row = row.child(
                 div()
@@ -3522,6 +3943,34 @@ impl SettingsView {
             .child(row)
             .child(self.field_error(&key));
         if self.prompt_picker == Some(PromptPicker::Icon) {
+            let custom_selected = custom_path.is_some();
+            let custom_control = button_base(
+                palette,
+                format!("prompt-icon-custom-{index}"),
+                custom_selected,
+            )
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(match custom_path.as_deref() {
+                Some(path) => icon_source_element(
+                    IconSource::Custom(path),
+                    16.0,
+                    if custom_selected {
+                        palette.on_accent
+                    } else {
+                        palette.text_soft
+                    },
+                ),
+                None => AppIcon::Plus
+                    .svg(16.0, rgb(palette.text_soft))
+                    .into_any_element(),
+            })
+            .child("自定义图标…")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.pick_custom_prompt_icon(index, cx);
+            }));
             field = field.child(
                 div()
                     .flex()
@@ -3529,13 +3978,13 @@ impl SettingsView {
                     .gap_2()
                     .p_2()
                     .rounded_md()
-                    .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+                    .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
                     .bg(rgb(palette.bg))
                     .children(ActionIcon::ALL.iter().copied().map(|choice| {
                         icon_control(
                             format!("prompt-icon-{}", choice.id()),
                             choice,
-                            icon == choice,
+                            current_builtin == Some(choice),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.draft.prompts[index].icon =
@@ -3543,7 +3992,8 @@ impl SettingsView {
                             this.prompt_picker = None;
                             cx.notify();
                         }))
-                    })),
+                    }))
+                    .child(custom_control),
             );
         }
         field
@@ -3754,7 +4204,7 @@ impl SettingsView {
                 .gap_2()
                 .p_2()
                 .rounded_md()
-                .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+                .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
                 .bg(rgb(palette.bg));
             for (code, _) in NATURAL_CASES {
                 if other == Some(code) {
@@ -3900,7 +4350,7 @@ impl SettingsView {
                 .gap_1()
                 .p_2()
                 .rounded_md()
-                .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+                .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
                 .bg(rgb(palette.bg))
         };
         match self.prompt_picker {
@@ -4187,7 +4637,7 @@ impl SettingsView {
         let (send, receive) = tokio::sync::oneshot::channel();
         let anthropic = service == "anthropic";
         if std::thread::Builder::new()
-            .name("textgo-models".into())
+            .name("rustytext-models".into())
             .spawn(move || {
                 let _ = send.send(crate::ai::fetch_service_models(provider, anthropic));
             })
@@ -4594,7 +5044,8 @@ impl SettingsView {
                 .child("检查中…")
                 .into_any_element()
         } else {
-            button(palette, "about-check-update", "检查更新", false)
+            text_link(palette, "about-check-update")
+                .child("检查更新")
                 .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(cx)))
                 .into_any_element()
         };
@@ -4647,8 +5098,9 @@ impl SettingsView {
                             .child(self.hint(&status));
                         if matches!(&self.update_check, UpdateCheck::Finished(Ok(Some(_)))) {
                             row = row.child(
-                                button(palette, "about-open-release", "查看发布页", true)
+                                text_link(palette, "about-open-release")
                                     .self_start()
+                                    .child("查看发布页")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if !crate::platform::open_target(RELEASES_URL) {
                                             this.banner =
@@ -4662,8 +5114,14 @@ impl SettingsView {
                     })
                     .child(settings_divider(palette))
                     .child(
-                        button(palette, "about-open-repository", "GitHub 仓库", false)
+                        text_link(palette, "about-open-repository")
                             .self_start()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(AppIcon::GitHub.svg(16.0, rgb(palette.accent)))
+                            .child("GitHub 仓库")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if !crate::platform::open_target(REPOSITORY_URL) {
                                     this.banner =
@@ -4766,7 +5224,7 @@ impl SettingsView {
                     .w_full()
                     .p_3()
                     .rounded_md()
-                    .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+                    .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
                     .bg(rgb(palette.inset))
                     .border_1()
                     .border_color(inset_panel_border(
@@ -4869,7 +5327,7 @@ impl SettingsView {
                         .w_full()
                         .p_2()
                         .rounded_md()
-                        .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+                        .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
                         .bg(rgb(palette.surface))
                         .border_1()
                         .border_color(inset_panel_border(Theme::global(cx), None))
@@ -4882,7 +5340,7 @@ impl SettingsView {
                                 .px_2()
                                 .py_1()
                                 .rounded_md()
-                                .when_some(palette.unified_radius, |el, radius| {
+                                .when_some(palette.surface_radius, |el, radius| {
                                     el.rounded(radius / 2.)
                                 })
                                 .bg(rgb(bg))
@@ -4925,12 +5383,23 @@ fn apply_slider_value(settings: &mut Settings, key: &str, value: i64) {
             settings.unified_corner_radius =
                 value.clamp(UNIFIED_CORNER_RADIUS_MIN, UNIFIED_CORNER_RADIUS_MAX);
         }
-        "toolbar.corner_radius" => settings.toolbar_corner_radius = value.clamp(0, 24),
-        "toolbar.opacity" => settings.toolbar_opacity = value.clamp(50, 100),
+        "appearance.settings_corner_radius" => {
+            settings.settings_corner_radius =
+                value.clamp(SETTINGS_CORNER_RADIUS_MIN, SETTINGS_CORNER_RADIUS_MAX);
+        }
+        "toolbar.corner_radius" => {
+            settings.toolbar_corner_radius = value.clamp(0, TOOLBAR_CORNER_RADIUS_MAX)
+        }
+        "toolbar.opacity" => {
+            settings.toolbar_opacity = value.clamp(TOOLBAR_OPACITY_MIN, TOOLBAR_OPACITY_MAX)
+        }
+        "toolbar.size" => {
+            settings.toolbar_scale = value.clamp(TOOLBAR_SCALE_MIN, TOOLBAR_SCALE_MAX);
+        }
         "toolbar.animation_duration" => settings.toolbar_animation_duration = value.clamp(50, 300),
         "toolbar.auto_hide_delay" => settings.toolbar_auto_hide_delay = value.clamp(1, 10),
-        "popup.corner_radius" => settings.popup_corner_radius = value.clamp(0, 18),
-        "popup.opacity" => settings.popup_opacity = value.clamp(80, 100),
+        "popup.corner_radius" => settings.popup_corner_radius = value.clamp(0, POPUP_CORNER_RADIUS_MAX),
+        "popup.opacity" => settings.popup_opacity = value.clamp(POPUP_OPACITY_MIN, POPUP_OPACITY_MAX),
         "popup.font_size" => settings.popup_font_size = value.clamp(12, 18),
         _ => {}
     }
@@ -4942,13 +5411,6 @@ fn apply_appearance_choice(settings: &mut Settings, kind: AppearancePicker, valu
             if let Ok(count) = value.parse::<i64>() {
                 settings.toolbar_action_count = count.clamp(0, 12);
             }
-        }
-        AppearancePicker::ToolbarSize => {
-            settings.toolbar_size = match value {
-                "small" => ToolbarSize::Small,
-                "large" => ToolbarSize::Large,
-                _ => ToolbarSize::Medium,
-            };
         }
         AppearancePicker::ToolbarPosition => {
             settings.toolbar_position = match value {
@@ -4973,17 +5435,8 @@ fn apply_appearance_choice(settings: &mut Settings, kind: AppearancePicker, valu
 fn appearance_kind_code(kind: AppearancePicker) -> &'static str {
     match kind {
         AppearancePicker::ActionCount => "actions",
-        AppearancePicker::ToolbarSize => "size",
         AppearancePicker::ToolbarPosition => "position",
         AppearancePicker::Animation => "animation",
-    }
-}
-
-fn toolbar_size_label(size: ToolbarSize) -> &'static str {
-    match size {
-        ToolbarSize::Small => "小",
-        ToolbarSize::Medium => "中",
-        ToolbarSize::Large => "大",
     }
 }
 
@@ -5030,7 +5483,7 @@ fn card(palette: Palette, theme: &Theme) -> Div {
         .w_full()
         .p_4()
         .rounded_xl()
-        .when_some(palette.unified_radius, |el, radius| el.rounded(radius))
+        .when_some(palette.surface_radius, |el, radius| el.rounded(radius))
         .bg(rgb(palette.surface))
         .border_1()
         .border_color(theme.border)
@@ -5180,6 +5633,16 @@ fn button_color(palette: Palette, primary: bool) -> u32 {
     }
 }
 
+/// Borderless inline link: keeps the text/action without button chrome.
+fn text_link(palette: Palette, id: impl Into<ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .text_sm()
+        .text_color(rgb(palette.accent))
+        .cursor_pointer()
+        .hover(move |style| style.text_color(rgb(palette.text)))
+}
+
 /// Shared button chrome: bordered rounded surface with small text and pointer.
 fn button_base(palette: Palette, id: impl Into<ElementId>, primary: bool) -> Stateful<Div> {
     let base = div()
@@ -5187,7 +5650,7 @@ fn button_base(palette: Palette, id: impl Into<ElementId>, primary: bool) -> Sta
         .px_3()
         .py_1()
         .rounded_md()
-        .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+        .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
         .border_1()
         .text_sm()
         .cursor_pointer();
@@ -5386,7 +5849,7 @@ impl SettingsView {
             .px_2()
             .py_1()
             .rounded_md()
-            .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+            .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
             .flex()
             .flex_row()
             .items_center()
@@ -5470,7 +5933,7 @@ impl Render for SettingsView {
                     .w_full()
                     .p_2()
                     .rounded_md()
-                    .when_some(palette.unified_radius, |el, radius| el.rounded(radius / 2.))
+                    .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
                     .bg(rgb(bg))
                     .border_1()
                     .border_color(rgb(border))
@@ -5545,8 +6008,8 @@ impl Render for SettingsView {
                     .min_w(px(0.0))
                     .h_full()
                     .bg(rgb(palette.bg))
-                    .rounded_tl(palette.unified_radius.unwrap_or(px(CONTENT_CORNER_RADIUS)))
-                    .rounded_bl(palette.unified_radius.unwrap_or(px(CONTENT_CORNER_RADIUS)))
+                    .rounded_tl(palette.surface_radius.unwrap_or(px(CONTENT_CORNER_RADIUS)))
+                    .rounded_bl(palette.surface_radius.unwrap_or(px(CONTENT_CORNER_RADIUS)))
                     .border_l_1()
                     .border_color(rgb(palette.border))
                     .overflow_hidden()
@@ -5883,6 +6346,7 @@ mod appearance_tests {
     #[ignore = "opens the native settings window; run explicitly on an interactive desktop"]
     fn settings_theme_preview_updates_kit_widgets_and_can_be_reverted() {
         use super::{window_options, Palette, SettingsInit, SettingsView, Tab, ToggleTarget};
+        use rustytext_core::constants::SETTINGS_CORNER_RADIUS_DEFAULT;
         use gpui_kit::{
             component::{Theme, ThemeMode},
             px, AppContext,
@@ -5925,7 +6389,14 @@ mod appearance_tests {
                                     [theme.background, theme.primary, theme.selection, theme.ring]
                                 };
                                 let light_colors = kit_colors(Theme::global(cx));
-                                let original_radius = Theme::global(cx).radius_tokens();
+                                apply_slider_value(
+                                    &mut view.draft.settings,
+                                    "appearance.settings_corner_radius",
+                                    11,
+                                );
+                                view.apply_corner_radius(cx);
+                                let custom_settings_radius =
+                                    view.palette.surface_radius == Some(px(11.));
                                 view.apply_toggle(ToggleTarget::UnifiedCornerRadius);
                                 apply_slider_value(
                                     &mut view.draft.settings,
@@ -5933,7 +6404,7 @@ mod appearance_tests {
                                     14,
                                 );
                                 view.apply_corner_radius(cx);
-                                let previewed_corners = view.palette.unified_radius
+                                let previewed_corners = view.palette.surface_radius
                                     == Some(px(14.))
                                     && Theme::global(cx).radius_tokens().xl == px(14.)
                                     && !view.saved.settings.use_unified_corner_radius;
@@ -5948,7 +6419,7 @@ mod appearance_tests {
                                 view.preview_appearance(AppearanceMode::System, window, cx);
                                 let follows_system = Theme::global(cx).is_dark()
                                     == ThemeMode::from(window.appearance()).is_dark();
-                                let preserved_corners = view.palette.unified_radius
+                                let preserved_corners = view.palette.surface_radius
                                     == Some(px(14.))
                                     && Theme::global(cx).radius_tokens().xl == px(14.);
                                 view.reset_draft(window, cx);
@@ -5956,11 +6427,15 @@ mod appearance_tests {
                                     && !Theme::global(cx).is_dark()
                                     && kit_colors(Theme::global(cx)) == light_colors
                                     && view.palette.bg == Palette::for_mode(false).bg;
-                                let restored_corners = view.palette.unified_radius.is_none()
-                                    && Theme::global(cx).radius_tokens().md == original_radius.md
-                                    && Theme::global(cx).radius_tokens().lg == original_radius.lg;
+                                let default_radius =
+                                    px(SETTINGS_CORNER_RADIUS_DEFAULT as f32);
+                                let restored_corners = view.palette.surface_radius
+                                    == Some(default_radius)
+                                    && Theme::global(cx).radius_tokens().md == default_radius / 2.
+                                    && Theme::global(cx).radius_tokens().lg == default_radius;
                                 [
                                     started_light,
+                                    custom_settings_radius,
                                     previewed_dark,
                                     follows_system,
                                     reverted,
@@ -5984,10 +6459,10 @@ mod appearance_tests {
             })
             .detach();
         });
-        assert_eq!(result.borrow_mut().take().unwrap().unwrap(), [true; 7]);
+        assert_eq!(result.borrow_mut().take().unwrap().unwrap(), [true; 8]);
     }
 
-    use rustytext_core::model::{Settings, ToolbarAnimation, ToolbarPosition, ToolbarSize};
+    use rustytext_core::model::{Settings, ToolbarAnimation, ToolbarPosition};
 
     #[test]
     fn appearance_slider_values_clamp_to_reference_ranges() {
@@ -5995,7 +6470,11 @@ mod appearance_tests {
         apply_slider_value(&mut settings, "appearance.unified_corner_radius", -999);
         assert_eq!(settings.unified_corner_radius, 0);
         apply_slider_value(&mut settings, "appearance.unified_corner_radius", 999);
-        assert_eq!(settings.unified_corner_radius, 18);
+        assert_eq!(settings.unified_corner_radius, 24);
+        apply_slider_value(&mut settings, "appearance.settings_corner_radius", -999);
+        assert_eq!(settings.settings_corner_radius, 0);
+        apply_slider_value(&mut settings, "appearance.settings_corner_radius", 999);
+        assert_eq!(settings.settings_corner_radius, 24);
         apply_slider_value(&mut settings, "toolbar.offset_x", -999);
         assert_eq!(settings.toolbar_position_offset_x, -200);
         apply_slider_value(&mut settings, "toolbar.offset_y", 999);
@@ -6003,15 +6482,21 @@ mod appearance_tests {
         apply_slider_value(&mut settings, "toolbar.corner_radius", 99);
         assert_eq!(settings.toolbar_corner_radius, 24);
         apply_slider_value(&mut settings, "toolbar.opacity", 1);
-        assert_eq!(settings.toolbar_opacity, 50);
+        assert_eq!(settings.toolbar_opacity, 10);
+        apply_slider_value(&mut settings, "toolbar.size", 999);
+        assert_eq!(settings.toolbar_scale, 200);
+        apply_slider_value(&mut settings, "toolbar.size", 1);
+        assert_eq!(settings.toolbar_scale, 60);
+        apply_slider_value(&mut settings, "toolbar.size", 100);
+        assert_eq!(settings.toolbar_scale, 100);
         apply_slider_value(&mut settings, "toolbar.animation_duration", 999);
         assert_eq!(settings.toolbar_animation_duration, 300);
         apply_slider_value(&mut settings, "toolbar.auto_hide_delay", 0);
         assert_eq!(settings.toolbar_auto_hide_delay, 1);
         apply_slider_value(&mut settings, "popup.corner_radius", 99);
-        assert_eq!(settings.popup_corner_radius, 18);
+        assert_eq!(settings.popup_corner_radius, 24);
         apply_slider_value(&mut settings, "popup.opacity", 1);
-        assert_eq!(settings.popup_opacity, 80);
+        assert_eq!(settings.popup_opacity, 10);
         apply_slider_value(&mut settings, "popup.font_size", 99);
         assert_eq!(settings.popup_font_size, 18);
     }
@@ -6023,8 +6508,6 @@ mod appearance_tests {
         assert_eq!(settings.toolbar_action_count, 4);
         apply_appearance_choice(&mut settings, AppearancePicker::ActionCount, "99");
         assert_eq!(settings.toolbar_action_count, 12);
-        apply_appearance_choice(&mut settings, AppearancePicker::ToolbarSize, "large");
-        assert_eq!(settings.toolbar_size, ToolbarSize::Large);
         apply_appearance_choice(
             &mut settings,
             AppearancePicker::ToolbarPosition,

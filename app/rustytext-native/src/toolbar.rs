@@ -13,6 +13,9 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use rustytext_core::constants::{
+    POPUP_OPACITY_MAX, POPUP_OPACITY_MIN, TOOLBAR_OPACITY_MAX, TOOLBAR_OPACITY_MIN,
+};
 use rustytext_core::gesture::Point;
 use rustytext_core::toolbar::{place_toolbar, MonitorInfo, Rect, ToolbarEntry};
 
@@ -544,10 +547,12 @@ impl ToolbarController {
         title: &str,
         draft: Arc<crate::actions::PendingPrompt>,
         anchor: Point,
+        source_window: Option<isize>,
     ) -> Result<(), String> {
         self.ensure_window()?;
         let state = self.state.as_mut().expect("toolbar state");
         hide_state(self.hwnd as HWND, state);
+        state.source_window = source_window;
         let config = state.config.load();
         open_result(
             state,
@@ -577,7 +582,7 @@ impl ToolbarController {
         state.mouse_anchor = anchor.1;
         let monitor = monitor_for(anchor.0);
         let config = self.config.load();
-        let size_factor = config.settings.toolbar_size.scale_factor();
+        let size_factor = config.settings.toolbar_scale_factor();
         let layout_scale = monitor.scale * size_factor;
         state.scale = layout_scale;
         state.monitor_scale = monitor.scale;
@@ -1401,7 +1406,10 @@ fn render_popup(state: &ToolbarWindowState) {
     let config = state.config.load();
     let monitor_scale = popup.monitor_scale.max(0.25) as f32;
     let radius = config.settings.effective_popup_corner_radius().max(0) as f32 * monitor_scale;
-    let opacity = config.settings.popup_opacity.clamp(80, 100) as u8;
+    let opacity = config
+        .settings
+        .popup_opacity
+        .clamp(POPUP_OPACITY_MIN, POPUP_OPACITY_MAX) as u8;
     let (width, height) = (popup.width, popup.height);
     let mut surface = crate::toolbar_surface::Surface::new(width, height);
     let (w, h) = (width as f32, height as f32);
@@ -1446,19 +1454,16 @@ fn render_popup(state: &ToolbarWindowState) {
         } else {
             palette.text
         };
-        let icon = crate::action_icons::icon_for_rule(&entry.rule);
         let icon_x = rect.left + row_pad;
-        if let Some(raster) = crate::toolbar_icons::raster(icon, icon_px) {
-            surface.blend_mask(
-                icon_x,
-                rect.top + (rect.height() - icon_px) / 2,
-                raster.width,
-                raster.height,
-                &raster.coverage,
-                text_color,
-                255,
-            );
-        }
+        draw_action_icon(
+            &mut surface,
+            crate::action_icons::rule_icon_source(&entry.rule),
+            icon_x,
+            rect.top + (rect.height() - icon_px) / 2,
+            icon_px,
+            text_color,
+            255,
+        );
         if let Some(text) = unsafe { rasterize_text(popup.font, &entry.label) } {
             let text_x = icon_x + icon_px + gap;
             let text_y = rect.top + ((rect.height() - text.measured_height) / 2).max(0);
@@ -1769,6 +1774,7 @@ fn open_result(
         settings,
         engine,
         state.history.clone(),
+        state.source_window,
     )?;
     state
         .pinned_results
@@ -1815,13 +1821,14 @@ unsafe fn execute_entry(hwnd: HWND, state: &mut ToolbarWindowState, entry: Toolb
             let request = report
                 .pending_prompt
                 .map(|draft| ResultRequest::PendingPrompt(Arc::from(draft)))
-                .or_else(|| report.ai_session_id.map(ResultRequest::Session));
+                .or_else(|| report.ai_session_id.map(ResultRequest::Session))
+                .or_else(|| report.popup_text.map(ResultRequest::Text));
             if let Some(request) = request {
                 if let Err(err) =
                     open_result(state, request, &entry.label, anchor, &config.settings)
                 {
                     crate::log_event(&err);
-                    show_error_for_state(hwnd, state, "无法打开 AI 结果弹窗");
+                    show_error_for_state(hwnd, state, "无法打开结果弹窗");
                 }
             }
         }
@@ -1856,7 +1863,7 @@ unsafe fn show_error_for_state(hwnd: HWND, state: &mut ToolbarWindowState, messa
                 scale: monitor.scale,
             });
     let config = state.config.load();
-    let layout_scale = monitor.scale * config.settings.toolbar_size.scale_factor();
+    let layout_scale = monitor.scale * config.settings.toolbar_scale_factor();
     state.scale = layout_scale;
     if let Ok((font, owned)) = make_font(layout_scale) {
         replace_font(state, font, owned);
@@ -1914,7 +1921,10 @@ fn render_window(hwnd: HWND, state: &ToolbarWindowState) {
         let monitor_scale = state.monitor_scale.max(0.25) as f32;
         let radius =
             config.settings.effective_toolbar_corner_radius().max(0) as f32 * monitor_scale;
-        let opacity = config.settings.toolbar_opacity.clamp(50, 100) as u8;
+        let opacity = config
+            .settings
+            .toolbar_opacity
+            .clamp(TOOLBAR_OPACITY_MIN, TOOLBAR_OPACITY_MAX) as u8;
 
         let mut surface = crate::toolbar_surface::Surface::new(width, height);
         let (w, h) = (width as f32, height as f32);
@@ -1976,7 +1986,7 @@ fn render_window(hwnd: HWND, state: &ToolbarWindowState) {
                     palette.text
                 };
                 let icon_px = icon_size(state.scale);
-                let icon = crate::action_icons::icon_for_rule(&entry.rule);
+                let icon_source = crate::action_icons::rule_icon_source(&entry.rule);
                 if state.show_text {
                     let Some(text) = rasterize_text(state.font, &entry.label) else {
                         continue;
@@ -1984,17 +1994,15 @@ fn render_window(hwnd: HWND, state: &ToolbarWindowState) {
                     let gap = icon_gap(state.scale);
                     let total = icon_px + gap + text.measured_width;
                     let start_x = rect.left + ((rect.width() - total) / 2).max(0);
-                    if let Some(raster) = crate::toolbar_icons::raster(icon, icon_px) {
-                        surface.blend_mask(
-                            start_x,
-                            rect.top + (rect.height() - icon_px) / 2,
-                            raster.width,
-                            raster.height,
-                            &raster.coverage,
-                            text_color,
-                            255,
-                        );
-                    }
+                    draw_action_icon(
+                        &mut surface,
+                        icon_source,
+                        start_x,
+                        rect.top + (rect.height() - icon_px) / 2,
+                        icon_px,
+                        text_color,
+                        255,
+                    );
                     let text_x = start_x + icon_px + gap;
                     let text_y = rect.top + ((rect.height() - text.measured_height) / 2).max(0);
                     surface.blend_mask(
@@ -2006,13 +2014,13 @@ fn render_window(hwnd: HWND, state: &ToolbarWindowState) {
                         text_color,
                         255,
                     );
-                } else if let Some(raster) = crate::toolbar_icons::raster(icon, icon_px) {
-                    surface.blend_mask(
+                } else {
+                    draw_action_icon(
+                        &mut surface,
+                        icon_source,
                         rect.left + (rect.width() - icon_px) / 2,
                         rect.top + (rect.height() - icon_px) / 2,
-                        raster.width,
-                        raster.height,
-                        &raster.coverage,
+                        icon_px,
                         text_color,
                         255,
                     );
@@ -2058,6 +2066,38 @@ struct TextMask {
     measured_width: i32,
     measured_height: i32,
     coverage: Vec<u8>,
+}
+
+/// Draw a built-in (theme-tinted) or custom (original colour) action icon.
+fn draw_action_icon(
+    surface: &mut crate::toolbar_surface::Surface,
+    source: crate::action_icons::IconSource<'_>,
+    x: i32,
+    y: i32,
+    icon_px: i32,
+    color: u32,
+    alpha: u8,
+) {
+    match source {
+        crate::action_icons::IconSource::Builtin(icon) => {
+            if let Some(raster) = crate::toolbar_icons::raster(icon, icon_px) {
+                surface.blend_mask(
+                    x,
+                    y,
+                    raster.width,
+                    raster.height,
+                    &raster.coverage,
+                    color,
+                    alpha,
+                );
+            }
+        }
+        crate::action_icons::IconSource::Custom(path) => {
+            if let Some(icon) = crate::toolbar_icons::raster_custom(path, icon_px) {
+                surface.blend_rgba(x, y, icon.width, icon.height, &icon.pixels, alpha);
+            }
+        }
+    }
 }
 
 unsafe fn rasterize_text(font: isize, text: &str) -> Option<TextMask> {
