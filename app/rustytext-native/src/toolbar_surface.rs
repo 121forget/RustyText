@@ -194,9 +194,7 @@ impl Surface {
                 if a == 0 {
                     continue;
                 }
-                let scale = |value: u8| {
-                    ((value as u32 * alpha as u32 + 127) / 255) as u8
-                };
+                let scale = |value: u8| ((value as u32 * alpha as u32 + 127) / 255) as u8;
                 self.blend_premultiplied(
                     dest_x + col,
                     y,

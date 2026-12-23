@@ -40,7 +40,11 @@ pub(crate) const fn colorref(rgb: u32) -> u32 {
 }
 
 pub(crate) const fn border(dark: bool) -> u32 {
-    if dark { 0x363636 } else { 0xe5e7eb }
+    if dark {
+        0x363636
+    } else {
+        0xe5e7eb
+    }
 }
 
 pub(crate) fn apply_window_frame(hwnd: windows_sys::Win32::Foundation::HWND, dark: bool) {

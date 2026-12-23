@@ -163,6 +163,13 @@ impl MatcherSupport for AppMatcherSupport {
 pub struct SharedMatcherSupport(pub Arc<AppMatcherSupport>);
 
 impl MatcherSupport for SharedMatcherSupport {
+    fn extension_matches(&self, key: &str, text: &str) -> bool {
+        crate::third_party_extensions::matches(key, text)
+    }
+
+    fn extension_action_name(&self, key: &str) -> Option<String> {
+        crate::third_party_extensions::action_name(key)
+    }
     fn natural_language(&self, text: &str) -> Option<String> {
         self.0.natural_language(text)
     }

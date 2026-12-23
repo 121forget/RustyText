@@ -4,8 +4,8 @@
 //! Regenerate the fixture with:
 //!   node scripts/record-js-regexp.mjs > crates/rustytext-core/tests/fixtures/js_regexp_cases.json
 
-use serde::Deserialize;
 use rustytext_core::matcher::{compile_user_regex, regex_test};
+use serde::Deserialize;
 
 #[derive(Deserialize)]
 struct Case {

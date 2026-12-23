@@ -79,10 +79,7 @@ pub fn raster_custom(path: &str, size: i32) -> Option<ColorIcon> {
         .unwrap_or(0);
     let key = (path.to_string(), size, metadata.len(), modified);
     if let Ok(guard) = CUSTOM_CACHE.lock() {
-        if let Some(hit) = guard
-            .as_ref()
-            .and_then(|cache| cache.get(&key))
-        {
+        if let Some(hit) = guard.as_ref().and_then(|cache| cache.get(&key)) {
             return Some(hit.clone());
         }
     }
@@ -116,8 +113,8 @@ fn raster_svg_color(bytes: &[u8], size: i32) -> Option<ColorIcon> {
     let scale = size as f32 / tree_width.max(tree_height).max(1.0);
     let offset_x = (size as f32 - tree_width * scale) * 0.5;
     let offset_y = (size as f32 - tree_height * scale) * 0.5;
-    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale)
-        .post_translate(offset_x, offset_y);
+    let transform =
+        resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(offset_x, offset_y);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
     Some(ColorIcon {
         width: size,
@@ -154,8 +151,8 @@ fn raster_bitmap_color(bytes: &[u8], size: i32) -> Option<ColorIcon> {
         if alpha == 0 {
             continue;
         }
-        let destination = (offset_y as usize + y as usize) * row_bytes
-            + (offset_x as usize + x as usize) * 4;
+        let destination =
+            (offset_y as usize + y as usize) * row_bytes + (offset_x as usize + x as usize) * 4;
         if destination + 3 >= pixels.len() {
             continue;
         }

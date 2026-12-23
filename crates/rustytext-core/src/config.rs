@@ -3,15 +3,15 @@
 //! own identifier; it never reads or rewrites the original/Lite `.settings.dat`.
 
 use crate::constants::{
-    LLM_PROVIDERS, MODEL_MARK, POPUP_CORNER_RADIUS_MAX, POPUP_CORNER_RADIUS_MIN,
+    validate_icon_id, LLM_PROVIDERS, MODEL_MARK, POPUP_CORNER_RADIUS_MAX, POPUP_CORNER_RADIUS_MIN,
     POPUP_FONT_SIZE_MAX, POPUP_FONT_SIZE_MIN, POPUP_OPACITY_MAX, POPUP_OPACITY_MIN, PREDICATE_MARK,
     PROMPT_MARK, REGEXP_MARK, SCRIPT_MARK, SEARCHER_MARK, SETTINGS_CORNER_RADIUS_MAX,
     SETTINGS_CORNER_RADIUS_MIN, TOOLBAR_ACTION_COUNT_MAX, TOOLBAR_ACTION_COUNT_MIN,
     TOOLBAR_ANIMATION_DURATION_MAX, TOOLBAR_ANIMATION_DURATION_MIN, TOOLBAR_AUTO_HIDE_DELAY_MAX,
     TOOLBAR_AUTO_HIDE_DELAY_MIN, TOOLBAR_CORNER_RADIUS_MAX, TOOLBAR_CORNER_RADIUS_MIN,
     TOOLBAR_OPACITY_MAX, TOOLBAR_OPACITY_MIN, TOOLBAR_POSITION_OFFSET_MAX,
-    TOOLBAR_POSITION_OFFSET_MIN, TOOLBAR_SCALE_MAX, TOOLBAR_SCALE_MIN,
-    UNIFIED_CORNER_RADIUS_MAX, UNIFIED_CORNER_RADIUS_MIN, validate_icon_id,
+    TOOLBAR_POSITION_OFFSET_MIN, TOOLBAR_SCALE_MAX, TOOLBAR_SCALE_MIN, UNIFIED_CORNER_RADIUS_MAX,
+    UNIFIED_CORNER_RADIUS_MIN,
 };
 use crate::matcher::{builtin_case, natural_prompt_value, PROGRAMMING_CASES};
 use crate::model::{ConfigFile, NATURAL_CASES};
@@ -67,6 +67,8 @@ fn case_is_known(config: &ConfigFile, case: &str) -> Result<(), String> {
         || builtin_case(case).is_some()
         || NATURAL_CASES.iter().any(|(value, _)| *value == case)
         || PROGRAMMING_CASES.contains(&case)
+        || case == "editor_jump_location"
+        || crate::extensions::is_case(case)
     {
         return Ok(());
     }
@@ -101,7 +103,11 @@ fn case_is_known(config: &ConfigFile, case: &str) -> Result<(), String> {
 }
 
 fn action_is_known(config: &ConfigFile, action: &str) -> Result<(), String> {
-    if action.is_empty() || BUILTIN_ACTIONS.contains(&action) {
+    if action.is_empty()
+        || BUILTIN_ACTIONS.contains(&action)
+        || action == "extension-editor-jump"
+        || crate::extensions::is_action(action)
+    {
         return Ok(());
     }
     if let Some(id) = action.strip_prefix(SCRIPT_MARK) {
@@ -324,7 +330,11 @@ pub fn validate_config(config: &ConfigFile) -> Vec<ValidationIssue> {
         }
     }
     if !settings.app_icon_path.is_empty() {
-        if !settings.app_icon_path.to_ascii_lowercase().ends_with(".ico") {
+        if !settings
+            .app_icon_path
+            .to_ascii_lowercase()
+            .ends_with(".ico")
+        {
             issues.push(ValidationIssue::new(
                 "settings.appIconPath",
                 "must be a .ico file",
@@ -349,6 +359,18 @@ pub fn validate_config(config: &ConfigFile) -> Vec<ValidationIssue> {
             "must not be negative",
         ));
     }
+    if settings.editor_project_path.chars().count() > 4096 {
+        issues.push(ValidationIssue::new(
+            "settings.editorProjectPath",
+            "must be at most 4096 characters",
+        ));
+    }
+    if settings.editor_code_path.chars().count() > 4096 {
+        issues.push(ValidationIssue::new(
+            "settings.editorCodePath",
+            "must be at most 4096 characters",
+        ));
+    }
     issues
 }
 
@@ -356,6 +378,25 @@ pub fn default_config() -> ConfigFile {
     ConfigFile {
         schema_version: CURRENT_SCHEMA_VERSION,
         ..Default::default()
+    }
+}
+
+/// Remove the old editor jump registration while keeping editor preferences
+/// and unrelated custom rules. Called for both on-disk and imported profiles.
+fn migrate_legacy_editor_preset(config: &mut ConfigFile) {
+    const OLD_CASE: &str = "regexp-代码位置（文件:行[:列]）";
+    config.extra.remove("editorJumpPresetAdded");
+    for group in config.shortcuts.values_mut() {
+        group.rules.retain(|rule| rule.action != "go_to_location");
+    }
+    let still_used = config
+        .shortcuts
+        .values()
+        .any(|group| group.rules.iter().any(|rule| rule.case == OLD_CASE));
+    if !still_used {
+        config.regexps.retain(|item| {
+            item.id != "代码位置（文件:行[:列]）" || item.pattern != crate::location::PATTERN
+        });
     }
 }
 
@@ -399,6 +440,7 @@ pub fn import_config(json_text: &str) -> Result<ImportReport, String> {
     let mut config: ConfigFile =
         serde_json::from_str(json_text).map_err(|e| format!("invalid config JSON: {e}"))?;
     migrate_legacy_toolbar_scale(&mut config, json_text);
+    migrate_legacy_editor_preset(&mut config);
     if config.schema_version == 0 {
         // Documents without a version are likely legacy exports; do not guess.
         config.schema_version = 0;
@@ -419,6 +461,7 @@ pub fn load_config(path: &Path) -> Result<ConfigFile, String> {
             let mut config: ConfigFile =
                 serde_json::from_str(&text).map_err(|e| format!("config parse failed: {e}"))?;
             migrate_legacy_toolbar_scale(&mut config, &text);
+            migrate_legacy_editor_preset(&mut config);
             Ok(config)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(default_config()),
@@ -504,10 +547,8 @@ mod tests {
 
     #[test]
     fn legacy_toolbar_preset_maps_to_continuous_scale() {
-        let report = import_config(
-            r#"{"schemaVersion":1,"settings":{"toolbarSize":"large"}}"#,
-        )
-        .unwrap();
+        let report =
+            import_config(r#"{"schemaVersion":1,"settings":{"toolbarSize":"large"}}"#).unwrap();
         assert_eq!(report.config.settings.toolbar_scale, 112);
 
         let report = import_config(
@@ -888,5 +929,62 @@ mod tests {
         // Storage keeps the full document.
         let stored = serde_json::to_string(&config).unwrap();
         assert!(stored.contains("sk-openai-secret"));
+    }
+
+    #[test]
+    fn legacy_editor_preset_is_removed_on_import() {
+        let mut config = default_config();
+        assert!(!BUILTIN_ACTIONS.contains(&"go_to_location"));
+        assert!(config.regexps.is_empty());
+        config.settings.editor_code_path = r"D:\Apps\notepad++.exe".into();
+        config
+            .extra
+            .insert("editorJumpPresetAdded".into(), true.into());
+        config.regexps.push(crate::model::Regexp {
+            id: "代码位置（文件:行[:列]）".into(),
+            pattern: crate::location::PATTERN.into(),
+            ..Default::default()
+        });
+        let shortcut = crate::constants::DRAG_SHORTCUT;
+        config.shortcuts.insert(
+            shortcut.into(),
+            crate::model::Shortcut {
+                mode: crate::model::ExecutionMode::Quiet,
+                rules: vec![
+                    crate::model::Rule {
+                        id: "old-jump".into(),
+                        shortcut: shortcut.into(),
+                        case: "regexp-代码位置（文件:行[:列]）".into(),
+                        action: "go_to_location".into(),
+                        ..Default::default()
+                    },
+                    crate::model::Rule {
+                        id: "copy".into(),
+                        shortcut: shortcut.into(),
+                        action: "copy".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let report = import_config(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert!(report.accepted, "{:?}", report.issues);
+        assert!(!report.config.extra.contains_key("editorJumpPresetAdded"));
+        assert!(report.config.regexps.is_empty());
+        assert_eq!(
+            report.config.settings.editor_code_path,
+            config.settings.editor_code_path
+        );
+        let group = &report.config.shortcuts[shortcut];
+        assert_eq!(group.mode, crate::model::ExecutionMode::Quiet);
+        assert_eq!(group.rules.len(), 1);
+        assert_eq!(group.rules[0].action, "copy");
+
+        // A normal rule referring to the legacy pattern is still a custom rule.
+        config.shortcuts.get_mut(shortcut).unwrap().rules[1].case =
+            "regexp-代码位置（文件:行[:列]）".into();
+        migrate_legacy_editor_preset(&mut config);
+        assert_eq!(config.regexps.len(), 1);
     }
 }

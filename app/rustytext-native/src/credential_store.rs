@@ -12,10 +12,8 @@
 //!   credentials.
 //! * No secret value is ever logged or included in error strings.
 
-use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::slice;
@@ -29,10 +27,6 @@ use rustytext_core::secrets::{
 use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
 use windows_sys::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
-};
-use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
-    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 
 pub const SECRETS_FILE_NAME: &str = "secrets.dat";
@@ -235,105 +229,6 @@ pub fn config_file_has_plaintext_secrets(config_path: &Path) -> bool {
     load_config(config_path)
         .map(|config| config_contains_plaintext_secrets(&config))
         .unwrap_or(false)
-}
-
-fn wide_null(text: &str) -> Vec<u16> {
-    OsStr::new(text)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
-fn file_filter(parts: &[&str]) -> Vec<u16> {
-    let mut filter = Vec::new();
-    for part in parts {
-        filter.extend(OsStr::new(part).encode_wide());
-        filter.push(0);
-    }
-    filter.push(0);
-    filter
-}
-
-const JSON_FILTER: &[&str] = &["JSON 配置 (*.json)", "*.json", "所有文件 (*.*)", "*.*"];
-const ICON_FILTER: &[&str] = &[
-    "图标文件 (*.ico)",
-    "*.ico",
-    "所有文件 (*.*)",
-    "*.*",
-];
-const ACTION_ICON_FILTER: &[&str] = &[
-    "按钮图标 (*.svg;*.png;*.ico)",
-    "*.svg;*.png;*.ico",
-    "所有文件 (*.*)",
-    "*.*",
-];
-
-unsafe fn open_file_dialog(
-    title: &str,
-    default_name: Option<&str>,
-    save: bool,
-    filter_parts: &[&str],
-    default_ext: &str,
-) -> Option<PathBuf> {
-    let mut buffer = vec![0u16; 32768];
-    if let Some(name) = default_name {
-        for (slot, unit) in buffer.iter_mut().zip(name.encode_utf16()) {
-            *slot = unit;
-        }
-    }
-    let filter = file_filter(filter_parts);
-    let title_wide = wide_null(title);
-    let ext_wide = wide_null(default_ext);
-    let mut ofn: OPENFILENAMEW = std::mem::zeroed();
-    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-    ofn.hwndOwner = null_mut();
-    ofn.lpstrFilter = filter.as_ptr();
-    ofn.nFilterIndex = 1;
-    ofn.lpstrFile = buffer.as_mut_ptr();
-    ofn.nMaxFile = buffer.len() as u32;
-    ofn.lpstrTitle = title_wide.as_ptr();
-    ofn.lpstrDefExt = ext_wide.as_ptr();
-    let base_flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    ofn.Flags = if save {
-        base_flags | OFN_OVERWRITEPROMPT
-    } else {
-        base_flags | OFN_FILEMUSTEXIST
-    };
-    let ok = unsafe {
-        if save {
-            GetSaveFileNameW(&mut ofn)
-        } else {
-            GetOpenFileNameW(&mut ofn)
-        }
-    };
-    if ok == 0 {
-        return None;
-    }
-    let len = buffer.iter().position(|unit| *unit == 0).unwrap_or(0);
-    if len == 0 {
-        return None;
-    }
-    Some(PathBuf::from(String::from_utf16_lossy(&buffer[..len])))
-}
-
-/// Native "open JSON" dialog. Returns `None` when the user cancels.
-pub fn pick_open_json(title: &str) -> Option<PathBuf> {
-    unsafe { open_file_dialog(title, None, false, JSON_FILTER, "json") }
-}
-
-/// Native "save JSON" dialog. Returns `None` when the user cancels.
-pub fn pick_save_json(title: &str, default_name: &str) -> Option<PathBuf> {
-    unsafe { open_file_dialog(title, Some(default_name), true, JSON_FILTER, "json") }
-}
-
-/// Native "open icon" dialog. Returns `None` when the user cancels.
-pub fn pick_open_icon(title: &str) -> Option<PathBuf> {
-    unsafe { open_file_dialog(title, None, false, ICON_FILTER, "ico") }
-}
-
-/// Native "open action icon" dialog (SVG/PNG/ICO). Returns `None` on cancel.
-pub fn pick_open_action_icon(title: &str) -> Option<PathBuf> {
-    unsafe { open_file_dialog(title, None, false, ACTION_ICON_FILTER, "svg") }
 }
 
 /// Read a UTF-8 JSON document chosen by the user. Error strings omit contents.
@@ -596,8 +491,8 @@ pub fn run_config_smoke() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
     use rustytext_core::model::{CustomProvider, Prompt, Rule, Shortcut};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let unique = SystemTime::now()

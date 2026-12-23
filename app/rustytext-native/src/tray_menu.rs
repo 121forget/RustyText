@@ -10,11 +10,11 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED, ODT_MENU};
 use windows_sys::Win32::UI::HiDpi::SystemParametersInfoForDpi;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetClassNameW, GetCursorPos, PostMessageW,
-    EnumThreadWindows, GetWindowRect, GetWindowThreadProcessId, SetForegroundWindow, SetWindowPos,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetMenuInfo, TrackPopupMenuEx, MENUINFO, MF_DISABLED, MF_OWNERDRAW, MIM_BACKGROUND,
-    NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, EnumThreadWindows, GetClassNameW, GetCursorPos,
+    GetWindowRect, GetWindowThreadProcessId, PostMessageW, SetForegroundWindow, SetMenuInfo,
+    SetWindowPos, TrackPopupMenuEx, MENUINFO, MF_DISABLED, MF_OWNERDRAW, MIM_BACKGROUND,
+    NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
 };
 
 use crate::theme::{colorref, DARK_ACCENT, DARK_SURFACE, DARK_TEXT};
@@ -191,7 +191,11 @@ pub(super) fn show(hwnd: HWND, items: &[Item], dark: bool) -> u32 {
 fn window_has_class(hwnd: HWND, expected: &str) -> bool {
     let mut class = [0u16; 16];
     let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
-    len > 0 && class[..len as usize].iter().copied().eq(expected.encode_utf16())
+    len > 0
+        && class[..len as usize]
+            .iter()
+            .copied()
+            .eq(expected.encode_utf16())
 }
 
 unsafe extern "system" fn hide_menu_shadow(hwnd: HWND, data: LPARAM) -> i32 {
@@ -205,7 +209,12 @@ unsafe extern "system" fn hide_menu_shadow(hwnd: HWND, data: LPARAM) -> i32 {
             && shadow.bottom >= menu.bottom
         {
             SetWindowPos(
-                hwnd, null_mut(), 0, 0, 0, 0,
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
                 SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
             );
         }
@@ -231,13 +240,21 @@ pub(super) fn frame_active_popup(hwnd: HWND) {
         let mut bounds: RECT = std::mem::zeroed();
         if GetWindowRect(hwnd, &mut bounds) != 0 {
             let thread = GetWindowThreadProcessId(hwnd, null_mut());
-            EnumThreadWindows(thread, Some(hide_menu_shadow), (&bounds as *const RECT) as LPARAM);
+            EnumThreadWindows(
+                thread,
+                Some(hide_menu_shadow),
+                (&bounds as *const RECT) as LPARAM,
+            );
         }
     }
 }
 
 const fn canvas(dark: bool) -> u32 {
-    if dark { DARK_SURFACE } else { 0xffffff }
+    if dark {
+        DARK_SURFACE
+    } else {
+        0xffffff
+    }
 }
 
 pub(super) fn measure(event: &mut MEASUREITEMSTRUCT) -> bool {
@@ -306,7 +323,11 @@ unsafe fn draw_row(event: &DRAWITEMSTRUCT, item: &DrawItem) {
     let prior_font = SelectObject(dc, item.font);
     let prior_background = SetBkMode(dc, TRANSPARENT as i32);
     let text_color = if item.header {
-        if item.dark { DARK_ACCENT } else { 0x6b7280 }
+        if item.dark {
+            DARK_ACCENT
+        } else {
+            0x6b7280
+        }
     } else if item.dark {
         DARK_TEXT
     } else {
@@ -319,7 +340,13 @@ unsafe fn draw_row(event: &DRAWITEMSTRUCT, item: &DrawItem) {
         right: row.right - pad(10),
         ..row
     };
-    DrawTextW(dc, item.text.as_ptr(), item.text.len() as i32, &mut label, flags);
+    DrawTextW(
+        dc,
+        item.text.as_ptr(),
+        item.text.len() as i32,
+        &mut label,
+        flags,
+    );
     if item.checked {
         let check = [0x2713u16];
         let mut mark = RECT {

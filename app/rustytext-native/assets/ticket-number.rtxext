@@ -1,0 +1,1 @@
+{"format":"rustytext-extension","schemaVersion":1,"id":"ticket-number","name":"工单编号助手","version":"1.0.0","recognitions":[{"id":"ticket","name":"工单编号","pattern":"^TASK-[0-9]+$"}],"actions":[{"id":"extract","name":"提取工单数字","pattern":"^TASK-","replacement":""}]}

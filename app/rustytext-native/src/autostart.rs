@@ -126,7 +126,10 @@ mod tests {
         let name = "RustyText";
         let command = startup_command(Path::new(r"D:\带 空格\RustyText\rustytext.exe"));
         let result = std::panic::catch_unwind(|| {
-            assert_eq!(command, "\"D:\\带 空格\\RustyText\\rustytext.exe\" --autostart");
+            assert_eq!(
+                command,
+                "\"D:\\带 空格\\RustyText\\rustytext.exe\" --autostart"
+            );
             let exe = Path::new(r"D:\带 空格\RustyText\rustytext.exe");
             let other = quoted_exe(Path::new(r"D:\Other\rustytext.exe"));
             key.set_value(name, &other).unwrap();

@@ -891,11 +891,9 @@ impl ResultPopup {
                 );
                 set_text(body, draft.source());
             }
-            let radius = px(
-                settings
-                    .effective_popup_corner_radius()
-                    .clamp(0, POPUP_CORNER_RADIUS_MAX) as i32,
-            );
+            let radius = px(settings
+                .effective_popup_corner_radius()
+                .clamp(0, POPUP_CORNER_RADIUS_MAX) as i32);
             if radius > 0 {
                 let region =
                     CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
