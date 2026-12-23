@@ -508,6 +508,9 @@ pub struct Settings {
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub auto_start: bool,
+    /// Whether the application registers an icon in the Windows notification area.
+    #[serde(default = "default_true")]
+    pub show_in_system_tray: bool,
     #[serde(default = "default_true")]
     pub force_get_selection: bool,
     /// Reference `longPress` (disabled by default).
@@ -575,6 +578,19 @@ pub struct Settings {
     pub deno_path: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub python_path: String,
+    /// Default project directory used to resolve relative and bare source
+    /// locations for the "跳到编辑器" action. Empty means ask on demand.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub editor_project_path: String,
+    /// Manually selected executable. Retained when automatic selection is on.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub editor_code_path: String,
+    /// Older profiles infer the mode from whether they have an executable path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_auto_select: Option<bool>,
+    /// Keep the optional editor-jump matcher in the drag toolbar.
+    #[serde(default = "default_true")]
+    pub editor_jump_toolbar_auto_add: bool,
 }
 
 fn default_true() -> bool {
@@ -621,6 +637,11 @@ fn default_history_size() -> i64 {
 }
 
 impl Settings {
+    pub fn automatically_select_editor(&self) -> bool {
+        self.editor_auto_select
+            .unwrap_or_else(|| self.editor_code_path.trim().is_empty())
+    }
+
     /// Multiplier applied to toolbar logical dimensions. Out-of-range values
     /// are clamped so a corrupted config cannot collapse the toolbar.
     pub fn toolbar_scale_factor(&self) -> f64 {
@@ -665,6 +686,7 @@ impl Default for Settings {
             settings_corner_radius: default_settings_corner_radius(),
             enabled: true,
             auto_start: true,
+            show_in_system_tray: true,
             force_get_selection: true,
             long_press: false,
             long_press_duration: default_long_press_duration(),
@@ -693,6 +715,10 @@ impl Default for Settings {
             node_path: String::new(),
             deno_path: String::new(),
             python_path: String::new(),
+            editor_project_path: String::new(),
+            editor_code_path: String::new(),
+            editor_auto_select: None,
+            editor_jump_toolbar_auto_add: true,
         }
     }
 }

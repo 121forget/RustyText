@@ -20,7 +20,9 @@ use rustytext_core::history as core_history;
 use rustytext_core::matcher::{MatcherSupport, StaticSupport};
 use rustytext_core::model::{ActionType, ConfigFile, Entry, Prompt, Rule, TranslationPrompt};
 use rustytext_core::script::{ScriptError, ScriptInput, ScriptLanguage};
-use rustytext_core::toolbar::{plan_delivery, toolbar_label, DeliveryPlan, ToolbarEntry};
+use rustytext_core::toolbar::{
+    plan_delivery_with_extra, toolbar_label, DeliveryPlan, ToolbarEntry,
+};
 
 use crate::ai::{AiEngine, AiStartError};
 use crate::config_cell::ConfigCell;
@@ -426,6 +428,12 @@ pub fn execute_rule_action_with(
     services: &ActionServices<'_>,
 ) -> Result<ActionReport, ActionError> {
     let action = rule.action.as_str();
+    // A toolbar may still be open after the recognition was disabled.
+    if rustytext_core::extensions::is_case(&rule.case)
+        && !crate::third_party_extensions::matches(&rule.case, selection)
+    {
+        return Err(extension_unavailable());
+    }
     let is_prompt = action.starts_with(PROMPT_MARK);
     let is_script = action.starts_with(SCRIPT_MARK);
     let wants_history = rule.history == Some(true);
@@ -441,6 +449,20 @@ pub fn execute_rule_action_with(
         String::new()
     };
     let entry = base_entry(rule, selection, &clipboard);
+
+    if rustytext_core::extensions::is_action(action) {
+        let (label, output) = crate::third_party_extensions::transform(action, selection)
+            .ok_or_else(extension_unavailable)?;
+        let report = deliver_extension_output(rule, &output, ops)?;
+        if wants_history {
+            let mut history_entry = entry;
+            history_entry.action_type = Some(ActionType::Builtin);
+            history_entry.action_label = Some(label);
+            history_entry.result = Some(output);
+            record_history(services.history, history_entry);
+        }
+        return Ok(report);
+    }
 
     if let Some(id) = action.strip_prefix(PROMPT_MARK) {
         let prompt = config
@@ -543,6 +565,36 @@ pub fn execute_rule_action_with(
     Ok(report)
 }
 
+fn extension_unavailable() -> ActionError {
+    ActionError {
+        code: "extension_unavailable",
+        message: "扩展不可用，或所选文本不符合扩展规则",
+    }
+}
+
+fn deliver_extension_output(
+    rule: &Rule,
+    output: &str,
+    ops: &mut dyn ActionOps,
+) -> Result<ActionReport, ActionError> {
+    let (copy, popup) = match decide_output(rule, output) {
+        OutputDecision::Copy { .. } => (true, false),
+        OutputDecision::Popup { copy_on_popup } => (copy_on_popup, true),
+        OutputDecision::None => (false, false),
+        OutputDecision::Preview(_) => return Err(ActionError::preview_not_supported()),
+        OutputDecision::Replace { .. } => return Err(ActionError::unsupported_output_mode()),
+    };
+    if copy {
+        ops.set_clipboard_text(output)
+            .map_err(|_| ActionError::clipboard())?;
+    }
+    Ok(ActionReport {
+        copied: copy,
+        popup_text: popup.then(|| output.to_owned()),
+        ..Default::default()
+    })
+}
+
 /// Executes one rule against the selection (T11 wrapper). `clipboard` is only
 /// read from `ops` when a searcher template actually contains `{{clipboard}}`.
 #[cfg(test)]
@@ -594,7 +646,10 @@ fn run_rule_action_inner(
                 history_text,
             ))
         }
-        ActionPlan::Popup { text, copy_on_popup } => {
+        ActionPlan::Popup {
+            text,
+            copy_on_popup,
+        } => {
             if copy_on_popup {
                 ops.set_clipboard_text(&text)
                     .map_err(|_| ActionError::clipboard())?;
@@ -766,12 +821,18 @@ impl DeliverySink for ActionSink {
         // One snapshot per delivery: a save that lands mid-delivery never
         // mixes old and new rules.
         let config = self.config.load();
-        match plan_delivery(
+        let extra = config
+            .settings
+            .editor_jump_toolbar_auto_add
+            .then(|| crate::editor_jump::entry(&config, &result.shortcut, &result.text))
+            .flatten();
+        match plan_delivery_with_extra(
             &config,
             &result.shortcut,
             &result.text,
             &app_id,
             self.support.as_ref(),
+            extra,
         ) {
             DeliveryPlan::Skip(reason) => {
                 self.stats.plan_skipped.fetch_add(1, Ordering::Relaxed);
@@ -881,11 +942,11 @@ mod tests {
     use super::*;
     use crate::platform::{SelectionBounds, SelectionSource};
     use crate::worker::DeliverySink;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::mpsc;
     use rustytext_core::constants::DRAG_SHORTCUT;
     use rustytext_core::gesture::GestureKind;
     use rustytext_core::model::{ExecutionMode, Searcher, Shortcut};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
 
     #[derive(Default)]
     struct MockOps {
@@ -1216,11 +1277,13 @@ mod tests {
 
     fn prompt_config(server: &crate::ai::mock::MockServer) -> ConfigFile {
         let mut config = ConfigFile::default();
-        config.providers.push(rustytext_core::model::CustomProvider {
-            name: "mock".into(),
-            base_url: server.base_url(),
-            api_key: "sk-test-secret".into(),
-        });
+        config
+            .providers
+            .push(rustytext_core::model::CustomProvider {
+                name: "mock".into(),
+                base_url: server.base_url(),
+                api_key: "sk-test-secret".into(),
+            });
         config.prompts.push(rustytext_core::model::Prompt {
             id: "p1".into(),
             provider: "mock".into(),
@@ -1294,7 +1357,10 @@ mod tests {
         );
         let snapshot = wait_snapshot(&engine);
         assert_eq!(report.ai_session_id, Some(snapshot.id));
-        assert_eq!(snapshot.status, rustytext_core::ai::SessionStatus::Completed);
+        assert_eq!(
+            snapshot.status,
+            rustytext_core::ai::SessionStatus::Completed
+        );
         assert_eq!(snapshot.content, "done");
         let requests = server.requests();
         assert_eq!(requests.len(), 1);
@@ -1455,7 +1521,10 @@ mod tests {
         .with_ai(Arc::clone(&engine));
         quiet_sink.deliver(delivery("quiet selection"));
         let snapshot = wait_snapshot(&engine);
-        assert_eq!(snapshot.status, rustytext_core::ai::SessionStatus::Completed);
+        assert_eq!(
+            snapshot.status,
+            rustytext_core::ai::SessionStatus::Completed
+        );
         assert_eq!(snapshot.content, "quiet-ok");
         let action_snap = stats.snapshot();
         assert_eq!(action_snap.quiet_actions, 1);
@@ -1717,13 +1786,7 @@ mod tests {
         let mut popup_copy = rule("latex_to_omml", "");
         popup_copy.output_mode = Some(rustytext_core::model::OutputMode::Popup);
         popup_copy.clipboard = Some(true);
-        let report = run_rule_action(
-            &popup_copy,
-            r"$\frac{a}{b}$",
-            &config,
-            &mut ops,
-        )
-        .unwrap();
+        let report = run_rule_action(&popup_copy, r"$\frac{a}{b}$", &config, &mut ops).unwrap();
         assert!(report.copied);
         assert_eq!(ops.written.len(), 1);
         assert_eq!(report.popup_text.as_ref(), ops.written.first());
@@ -1844,7 +1907,10 @@ mod tests {
         r.history = Some(true);
         execute_rule_action_with(&r, "SEL", &config, &mut ops, &services).unwrap();
         let snapshot = wait_snapshot(&engine);
-        assert_eq!(snapshot.status, rustytext_core::ai::SessionStatus::Completed);
+        assert_eq!(
+            snapshot.status,
+            rustytext_core::ai::SessionStatus::Completed
+        );
         let entries = history.entries();
         assert_eq!(entries.len(), 1);
         let entry = &entries[0];

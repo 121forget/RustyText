@@ -10,11 +10,16 @@ description = "RustyText: low-footprint Windows selection toolbar (no WebView)"
 name = "rustytext"
 path = "src/main.rs"
 
+[[bin]]
+name = "rustytext-editor-jump"
+path = "src/editor_jump_helper.rs"
+
 [dependencies]
 rustytext-core = { path = "../../crates/rustytext-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "1"
+sha2 = "0.11"
 winreg = "0.56"
 gpui-kit = "=1.0.0"
 raw-window-handle = "0.6"
@@ -43,6 +48,8 @@ features = [
   "Win32_System_Threading",
   "Win32_System_Variant",
   "Win32_UI_Accessibility",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
 ]

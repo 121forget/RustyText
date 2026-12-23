@@ -472,7 +472,10 @@ pub enum ActionPlan {
     /// `open_paths`, and searcher expansions).
     OpenTargets(Vec<String>),
     /// Built-in text result to show in the existing result popup window.
-    Popup { text: String, copy_on_popup: bool },
+    Popup {
+        text: String,
+        copy_on_popup: bool,
+    },
 }
 
 /// Stable, log-safe reasons an action cannot be executed yet (or at all).
@@ -701,7 +704,10 @@ mod tests {
         );
         let omml = builtin_text_result("latex_to_omml", r"$\frac{a}{b}$").unwrap();
         assert!(omml.starts_with("<m:oMath"), "{omml}");
-        assert!(omml.contains("<m:f><m:num><m:r><m:t>a</m:t></m:r></m:num>"), "{omml}");
+        assert!(
+            omml.contains("<m:f><m:num><m:r><m:t>a</m:t></m:r></m:num>"),
+            "{omml}"
+        );
         assert!(omml.ends_with("</m:oMath>"), "{omml}");
     }
 

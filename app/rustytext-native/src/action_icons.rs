@@ -13,6 +13,7 @@ pub enum ActionIcon {
     Paste,
     OpenUrls,
     OpenPaths,
+    GoToLocation,
     Text,
     Case,
     Words,
@@ -44,6 +45,7 @@ impl ActionIcon {
             Self::Paste => "paste",
             Self::OpenUrls => "open_urls",
             Self::OpenPaths => "open_paths",
+            Self::GoToLocation => "go_to_location",
             Self::Text => "text",
             Self::Case => "case",
             Self::Words => "words",
@@ -73,6 +75,7 @@ impl ActionIcon {
             Self::Paste => "粘贴",
             Self::OpenUrls => "打开链接",
             Self::OpenPaths => "打开路径",
+            Self::GoToLocation => "跳到编辑器",
             Self::Text => "文本",
             Self::Case => "命名格式",
             Self::Words => "拆分单词",
@@ -116,6 +119,10 @@ impl ActionIcon {
             Self::OpenPaths => include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/assets/icons/act-open-paths.svg"
+            )),
+            Self::GoToLocation => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/act-go-to-location.svg"
             )),
             Self::Text => include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -199,6 +206,7 @@ impl ActionIcon {
         Self::Paste,
         Self::OpenUrls,
         Self::OpenPaths,
+        Self::GoToLocation,
         Self::Text,
         Self::Case,
         Self::Words,
@@ -250,6 +258,7 @@ pub fn icon_for_action(action: &str) -> ActionIcon {
         "paste" => ActionIcon::Paste,
         "open_urls" => ActionIcon::OpenUrls,
         "open_paths" => ActionIcon::OpenPaths,
+        "go_to_location" => ActionIcon::GoToLocation,
         "camel_case" | "pascal_case" | "lower_case" | "start_case" | "upper_case"
         | "snake_case" | "kebab_case" | "constant_case" => ActionIcon::Case,
         "words" => ActionIcon::Words,
@@ -271,10 +280,7 @@ pub enum IconSource<'a> {
 }
 
 /// Resolve a persisted icon id, falling back to `fallback` when absent.
-pub fn icon_source_for_id<'a>(
-    id: Option<&'a str>,
-    fallback: ActionIcon,
-) -> IconSource<'a> {
+pub fn icon_source_for_id<'a>(id: Option<&'a str>, fallback: ActionIcon) -> IconSource<'a> {
     match id {
         Some(id) => match rustytext_core::constants::custom_icon_path(id) {
             Some(path) => IconSource::Custom(path),
@@ -301,15 +307,13 @@ pub fn configured_icon_source<'a>(
 }
 
 /// Effective icon for an AI prompt entry.
-pub fn prompt_icon_source<'a>(
-    prompt: &'a rustytext_core::model::Prompt,
-) -> IconSource<'a> {
+pub fn prompt_icon_source<'a>(prompt: &'a rustytext_core::model::Prompt) -> IconSource<'a> {
     icon_source_for_id(prompt.icon.as_deref(), ActionIcon::Ai)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{icon_source_for_id, ActionIcon, IconSource};
+    use super::{icon_for_action, icon_source_for_id, ActionIcon, IconSource};
 
     #[test]
     fn all_icon_ids_round_trip() {
@@ -345,5 +349,21 @@ mod tests {
         for id in ["translate", "explain", "summarize", "polish"] {
             assert!(ids.contains(&id), "missing selectable icon: {id}");
         }
+    }
+
+    #[test]
+    fn go_to_location_uses_its_dedicated_icon_and_is_selectable() {
+        assert_eq!(icon_for_action("go_to_location"), ActionIcon::GoToLocation);
+        assert_eq!(
+            ActionIcon::from_id("go_to_location"),
+            ActionIcon::GoToLocation
+        );
+        assert_eq!(ActionIcon::GoToLocation.label(), "跳到编辑器");
+        assert!(ActionIcon::ALL.contains(&ActionIcon::GoToLocation));
+        assert_eq!(
+            icon_for_action("copy"),
+            ActionIcon::Copy,
+            "existing action icon mapping must not change"
+        );
     }
 }

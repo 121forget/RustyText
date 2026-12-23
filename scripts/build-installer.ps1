@@ -44,7 +44,7 @@ if ([string]::IsNullOrEmpty($Version)) {
 if (-not $SkipBuild) {
     Push-Location $root
     try {
-        & cargo build --release --locked
+        & cargo build --release --locked --bin rustytext
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit $LASTEXITCODE" }
     } finally { Pop-Location }
 }

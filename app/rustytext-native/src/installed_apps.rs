@@ -57,12 +57,7 @@ pub fn installed_apps() -> Vec<InstalledApp> {
     apps
 }
 
-fn collect(
-    root: &RegKey,
-    subkey: &str,
-    apps: &mut Vec<InstalledApp>,
-    seen: &mut HashSet<String>,
-) {
+fn collect(root: &RegKey, subkey: &str, apps: &mut Vec<InstalledApp>, seen: &mut HashSet<String>) {
     let key = match root.open_subkey(subkey) {
         Ok(key) => key,
         Err(_) => return,
@@ -76,12 +71,16 @@ fn collect(
             Ok(item) => item,
             Err(_) => continue,
         };
-        let name: String = item.get_value::<String, _>("DisplayName").unwrap_or_default();
+        let name: String = item
+            .get_value::<String, _>("DisplayName")
+            .unwrap_or_default();
         let name = name.trim();
         if name.is_empty() {
             continue;
         }
-        let icon: String = item.get_value::<String, _>("DisplayIcon").unwrap_or_default();
+        let icon: String = item
+            .get_value::<String, _>("DisplayIcon")
+            .unwrap_or_default();
         let uninstall: String = item
             .get_value::<String, _>("UninstallString")
             .unwrap_or_default();
@@ -129,7 +128,11 @@ fn exe_from_command(raw: &str) -> Option<PathBuf> {
         return None;
     }
     let first = if trimmed.starts_with('"') {
-        trimmed.trim_start_matches('"').split('"').next().unwrap_or("")
+        trimmed
+            .trim_start_matches('"')
+            .split('"')
+            .next()
+            .unwrap_or("")
     } else {
         trimmed.split_whitespace().next().unwrap_or("")
     };

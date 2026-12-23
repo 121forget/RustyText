@@ -1,3 +1,4 @@
+#![windows_subsystem = "windows"]
 #![allow(clippy::missing_safety_doc)]
 
 mod action_icons;
@@ -5,7 +6,9 @@ mod actions;
 mod ai;
 mod autostart;
 mod config_cell;
+mod config_dialog;
 mod credential_store;
+mod editor_jump;
 mod history;
 mod hooks;
 mod installed_apps;
@@ -14,6 +17,7 @@ mod result_popup;
 mod script;
 mod support;
 mod theme;
+mod third_party_extensions;
 mod toolbar;
 mod toolbar_icons;
 mod toolbar_surface;
@@ -35,35 +39,40 @@ use rustytext_core::config::{validate_config, CURRENT_SCHEMA_VERSION};
 use rustytext_core::model::{AppearanceMode, ConfigFile, Settings};
 use rustytext_core::stability::{self, SceneEvent};
 
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    LRESULT, WPARAM,
 };
-use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+use windows_sys::Win32::System::Console::{
+    AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 use windows_sys::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetMessageW, GetSystemMetrics,
-    GetWindowThreadProcessId, IsIconic, LoadCursorW, LoadIconW, LoadImageW,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
-    ShowWindow,
-    TranslateMessage, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, LR_LOADFROMFILE, MB_ICONERROR, MB_OK,
-    MSGF_MENU,
+    DispatchMessageW, FindWindowW, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId,
+    IsIconic, LoadCursorW, LoadIconW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, IDC_ARROW,
+    IDI_APPLICATION, IMAGE_ICON, LR_LOADFROMFILE, MB_ICONERROR, MB_OK, MSGF_MENU,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SW_RESTORE, SW_SHOWNORMAL,
     WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DRAWITEM, WM_ENTERIDLE, WM_LBUTTONUP,
     WM_MEASUREITEM, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 const APP_NAME: &str = "RustyText";
 const APP_ID: &str = "top.xylitol.rustytext";
+// Defined as (NIN_SELECT | NINF_KEY) in shellapi.h; not in windows-sys.
+const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 /// An earlier development build used a misspelled product identity.
 const MISNAMED_APP_ID: &str = "top.xylitol.rustytxet";
 /// Pre-rename configuration folder. Seeded into `APP_ID` once on first run so
@@ -74,7 +83,7 @@ const SINGLE_INSTANCE_MUTEX: &str = "Local\\RustyText-SingleInstance";
 const TRAY_CLASS: &str = "RustyTextTrayWindow";
 /// Icon resource id compiled by `build.rs` (`1 ICON "app.ico"`). Both the tray
 /// and gpui-kit's Windows backend load icon resource `1`.
-const APP_ICON_RESOURCE: u16 = 1;
+pub(crate) const APP_ICON_RESOURCE: u16 = 1;
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_TOOLBAR_EVENT: u32 = WM_APP + 2;
 /// Wake-up only: AI session state is pulled from the process-owned engine.
@@ -109,18 +118,18 @@ fn args_need_console(args: &[String]) -> bool {
         .any(|arg| (arg.starts_with("--") && arg != autostart::ARG) || arg == "-V" || arg == "-h")
 }
 
-/// Explorer-created processes own a fresh console. Detach it so the tray app
-/// shows no command window; inherited consoles (cmd/PowerShell) are shared
-/// with the caller and must be left alone.
-fn detach_standalone_console() {
+/// A GUI executable starts without a console. Diagnostics can reuse the
+/// caller's existing console; never allocate one or replace redirected output.
+fn attach_diagnostic_console() {
     unsafe {
-        let attached = GetConsoleProcessList(null_mut(), 0);
-        if attached <= 1 {
-            let _ = FreeConsole();
-            append_log(
-                &app_data_dir().join("native.log"),
-                &format!("console detached attached={attached}"),
-            );
+        let has_output = [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+            .into_iter()
+            .any(|stream| {
+                let handle = GetStdHandle(stream);
+                !handle.is_null() && handle != INVALID_HANDLE_VALUE
+            });
+        if !has_output {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
     }
 }
@@ -147,16 +156,8 @@ fn load_configured_app_icon(
         let path = std::path::Path::new(&settings.app_icon_path);
         if path.is_file() {
             let name = wide(&settings.app_icon_path);
-            let loaded = unsafe {
-                LoadImageW(
-                    null_mut(),
-                    name.as_ptr(),
-                    IMAGE_ICON,
-                    0,
-                    0,
-                    LR_LOADFROMFILE,
-                )
-            };
+            let loaded =
+                unsafe { LoadImageW(null_mut(), name.as_ptr(), IMAGE_ICON, 0, 0, LR_LOADFROMFILE) };
             if !loaded.is_null() {
                 return (loaded as HICON, true);
             }
@@ -228,6 +229,7 @@ struct AppState {
     custom_icon: Option<isize>,
     tray_added: bool,
     open_settings_requested: bool,
+    open_extensions_requested: bool,
     settings_open: bool,
     settings_hwnd: isize,
     settings_theme: Option<tokio::sync::watch::Sender<AppearanceMode>>,
@@ -270,6 +272,7 @@ fn with_state<R>(f: impl FnOnce(&mut AppState) -> R) -> R {
                 custom_icon: None,
                 tray_added: false,
                 open_settings_requested: false,
+                open_extensions_requested: false,
                 settings_open: false,
                 settings_hwnd: 0,
                 settings_theme: None,
@@ -501,21 +504,52 @@ fn tray_tooltip() -> String {
     APP_NAME.to_string()
 }
 
-fn set_notify_icon(state: &mut AppState, add: bool) -> bool {
+fn set_notify_icon(hwnd: HWND, icon: isize, add: bool) -> bool {
     let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    data.hWnd = state.tray_hwnd as HWND;
+    data.hWnd = hwnd;
     data.uID = 1;
-    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    if !add {
+        return unsafe { Shell_NotifyIconW(NIM_DELETE, &data) } != 0;
+    }
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     data.uCallbackMessage = WM_TRAY_CALLBACK;
-    data.hIcon = state.tray_icon as windows_sys::Win32::UI::WindowsAndMessaging::HICON;
+    data.hIcon = icon as windows_sys::Win32::UI::WindowsAndMessaging::HICON;
     let tip = wide(&tray_tooltip());
     let copy_len = tip.len().saturating_sub(1).min(data.szTip.len() - 1);
     data.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
-    let message = if add { NIM_ADD } else { NIM_DELETE };
-    let ok = unsafe { Shell_NotifyIconW(message, &data) } != 0;
-    if add {
-        state.tray_added = ok;
+    if unsafe { Shell_NotifyIconW(NIM_ADD, &data) } == 0 {
+        return false;
+    }
+    // The shell can reject version 4 and still retain the icon. Accept both
+    // modern and legacy callbacks rather than treating that as an add failure.
+    data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+    unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) };
+    true
+}
+
+fn sync_tray_visibility(added: &mut bool, visible: bool, apply: impl FnOnce(bool) -> bool) -> bool {
+    if *added != visible {
+        if !apply(visible) {
+            return false;
+        }
+        *added = visible;
+    }
+    true
+}
+
+fn refresh_system_tray(state: &mut AppState) -> bool {
+    let visible = state.config.settings.show_in_system_tray;
+    let hwnd = state.tray_hwnd as HWND;
+    let icon = state.tray_icon;
+    let ok = sync_tray_visibility(&mut state.tray_added, visible, |add| {
+        set_notify_icon(hwnd, icon, add)
+    });
+    if !ok {
+        append_log(
+            &state.log_path,
+            &format!("tray visibility update failed visible={visible}"),
+        );
     }
     ok
 }
@@ -528,7 +562,7 @@ fn refresh_tray_tip(state: &mut AppState) {
     data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     data.hWnd = state.tray_hwnd as HWND;
     data.uID = 1;
-    data.uFlags = NIF_TIP;
+    data.uFlags = NIF_TIP | NIF_SHOWTIP;
     let tip = wide(&tray_tooltip());
     let copy_len = tip.len().saturating_sub(1).min(data.szTip.len() - 1);
     data.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
@@ -782,8 +816,7 @@ fn save_config_from_ui(mut config: ConfigFile) -> Result<(), String> {
             })?;
             let appearance_changed =
                 state.config.settings.appearance_mode != config.settings.appearance_mode;
-            let icon_changed =
-                state.config.settings.app_icon_path != config.settings.app_icon_path;
+            let icon_changed = state.config.settings.app_icon_path != config.settings.app_icon_path;
             state.config = config;
             let snapshot = Arc::new(state.config.clone());
             if let Some(cell) = state.config_cell.as_ref() {
@@ -819,6 +852,7 @@ fn save_config_from_ui(mut config: ConfigFile) -> Result<(), String> {
             if icon_changed {
                 refresh_tray_icon(state);
             }
+            refresh_system_tray(state);
             refresh_tray_tip(state);
             let reloaded = state
                 .runtime
@@ -864,9 +898,7 @@ fn request_exit() {
             state.tray_added = false;
         }
         if let Some(icon) = state.custom_icon.take() {
-            unsafe {
-                DestroyIcon(icon as windows_sys::Win32::UI::WindowsAndMessaging::HICON)
-            };
+            unsafe { DestroyIcon(icon as windows_sys::Win32::UI::WindowsAndMessaging::HICON) };
         }
         if state.scene_wts_registered {
             platform::session::unregister_session_notifications(state.tray_hwnd as HWND);
@@ -927,7 +959,8 @@ fn handle_command(command: u32) {
         CMD_TOGGLE_FULLSCREEN_SAVING => toggle_fullscreen_saving(),
         CMD_EXIT => request_exit(),
         _ => {
-            if let Some((_, mode, _)) = APPEARANCE_COMMANDS.iter().find(|entry| entry.0 == command) {
+            if let Some((_, mode, _)) = APPEARANCE_COMMANDS.iter().find(|entry| entry.0 == command)
+            {
                 set_tray_appearance(*mode);
             }
         }
@@ -940,7 +973,11 @@ fn show_tray_menu(hwnd: HWND) {
     let (enabled, fullscreen_saving, appearance) = with_state(|state| {
         refresh_native_appearance(state);
         let settings = &state.config.settings;
-        (settings.enabled, settings.fullscreen_power_saving, settings.appearance_mode)
+        (
+            settings.enabled,
+            settings.fullscreen_power_saving,
+            settings.appearance_mode,
+        )
     });
     let appearance_items = APPEARANCE_COMMANDS.map(|(command, mode, label)| {
         let mut item = Item::command(command, label);
@@ -951,8 +988,22 @@ fn show_tray_menu(hwnd: HWND) {
         Item::header(concat!("RustyText v", env!("CARGO_PKG_VERSION"))),
         Item::separator(),
         Item::command(CMD_OPEN_SETTINGS, "打开设置"),
-        Item::command(CMD_TOGGLE_ENABLED, if enabled { "暂停划词" } else { "启用划词" }),
-        Item::command(CMD_TOGGLE_FULLSCREEN_SAVING, if fullscreen_saving { "全屏节能：开（点击关闭）" } else { "全屏节能：关（点击开启）" }),
+        Item::command(
+            CMD_TOGGLE_ENABLED,
+            if enabled {
+                "暂停划词"
+            } else {
+                "启用划词"
+            },
+        ),
+        Item::command(
+            CMD_TOGGLE_FULLSCREEN_SAVING,
+            if fullscreen_saving {
+                "全屏节能：开（点击关闭）"
+            } else {
+                "全屏节能：关（点击开启）"
+            },
+        ),
         Item::separator(),
         appearance_items[0],
         appearance_items[1],
@@ -985,12 +1036,22 @@ unsafe extern "system" fn wnd_proc(
             let event = (lparam as usize) & 0xFFFF;
             if event == WM_RBUTTONUP as usize {
                 show_tray_menu(hwnd);
-            } else if event == WM_LBUTTONUP as usize {
+            } else if event == WM_LBUTTONUP as usize
+                || event == NIN_SELECT as usize
+                || event == NIN_KEYSELECT as usize
+            {
                 request_open_settings();
             }
             0
         }
         WM_OPEN_SETTINGS => {
+            if wparam == 1 {
+                with_state(|state| {
+                    if !state.settings_open {
+                        state.open_extensions_requested = true;
+                    }
+                });
+            }
             request_open_settings();
             0
         }
@@ -1001,9 +1062,7 @@ unsafe extern "system" fn wnd_proc(
         WM_MEASUREITEM if lparam != 0 => {
             i32::from(tray_menu::measure(&mut *(lparam as *mut _))) as LRESULT
         }
-        WM_DRAWITEM if lparam != 0 => {
-            i32::from(tray_menu::draw(&*(lparam as *const _))) as LRESULT
-        }
+        WM_DRAWITEM if lparam != 0 => i32::from(tray_menu::draw(&*(lparam as *const _))) as LRESULT,
         WM_COMMAND => {
             handle_command((wparam & 0xFFFF) as u32);
             0
@@ -1116,8 +1175,11 @@ fn create_tray_window() -> Result<HWND, String> {
     let class = wide(TRAY_CLASS);
     let title = wide(APP_NAME);
     let hwnd = unsafe {
+        // This message-only/tray host must never become a taskbar button. The
+        // visible settings window has WS_EX_APPWINDOW and is the single shell
+        // surface users should see while the settings UI is open.
         CreateWindowExW(
-            0,
+            WS_EX_TOOLWINDOW,
             class.as_ptr(),
             title.as_ptr(),
             WS_OVERLAPPEDWINDOW,
@@ -1197,9 +1259,12 @@ fn run_message_loop() -> i32 {
                 state.config_path.to_string_lossy().into_owned(),
                 state.settings_auto_close_ms,
                 state.history.clone(),
+                std::mem::take(&mut state.open_extensions_requested),
             ))
         });
-        if let Some((config, config_path, auto_close_ms, history)) = pending_settings {
+        if let Some((config, config_path, auto_close_ms, history, open_extensions)) =
+            pending_settings
+        {
             with_state(|state| {
                 if let Some(toolbar) = state.toolbar.as_mut() {
                     toolbar.hide(toolbar::HideReason::OpenSettings);
@@ -1214,6 +1279,7 @@ fn run_message_loop() -> i32 {
                 version: VERSION,
                 auto_close_ms,
                 history,
+                open_extensions,
             });
             with_state(|state| {
                 state.settings_open = false;
@@ -1290,7 +1356,12 @@ fn run_message_loop() -> i32 {
                         .toolbar
                         .as_mut()
                         .expect("toolbar controller")
-                        .show_pending_prompt(&title, draft, request.trigger_pos, request.source_window);
+                        .show_pending_prompt(
+                            &title,
+                            draft,
+                            request.trigger_pos,
+                            request.source_window,
+                        );
                 }
                 let item_count = request.entries.len();
                 let generation = request.generation;
@@ -1506,7 +1577,7 @@ fn run_background(mode: RunMode) -> i32 {
         state.custom_icon = owned.then_some(icon as isize);
     });
 
-    let tray_ok = with_state(|state| set_notify_icon(state, true));
+    let tray_ok = with_state(|state| refresh_system_tray(state));
     if !tray_ok {
         eprintln!("tray=failed (Shell_NotifyIconW returned 0)");
         return 4;
@@ -2121,11 +2192,31 @@ fn init_main_thread_com() {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if !args_need_console(&args) {
-        detach_standalone_console();
+    if args_need_console(&args) {
+        attach_diagnostic_console();
     }
     init_process_log(app_data_dir().join("native.log"));
     init_main_thread_com();
+    // Give Explorer and alternate shells a stable identity for taskbar/dock
+    // grouping. Without this, GPUI's settings window can be treated as an
+    // unrelated app and Magic Vision may hide both the window and tray entry.
+    // Keep the shell identity aligned with the executable's version-resource
+    // AppUserModelID. Some alternate shells group taskbar/dock items by that
+    // property rather than the process-wide fallback used by Explorer.
+    let app_user_model_id = wide(APP_ID);
+    unsafe {
+        if let Err(err) =
+            SetCurrentProcessExplicitAppUserModelID(PCWSTR(app_user_model_id.as_ptr()))
+        {
+            append_log(
+                &app_data_dir().join("native.log"),
+                &format!(
+                    "process app user model id failed code=0x{:08X}",
+                    err.code().0 as u32
+                ),
+            );
+        }
+    }
     // Per-monitor DPI awareness so hook/UIA coordinates and native windows all
     // use physical pixels. Must run before any window is created.
     let _dpi_aware = platform::set_process_dpi_aware();
@@ -2190,8 +2281,33 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        args_need_console, migrate_legacy_app_data, APP_ID, LEGACY_APP_ID, MISNAMED_APP_ID,
+        args_need_console, migrate_legacy_app_data, sync_tray_visibility, APP_ID, LEGACY_APP_ID,
+        MISNAMED_APP_ID,
     };
+
+    #[test]
+    fn tray_visibility_transitions_apply_once_and_preserve_state_on_failure() {
+        let mut added = true;
+        let mut calls = Vec::new();
+        assert!(sync_tray_visibility(&mut added, true, |add| {
+            calls.push(add);
+            true
+        }));
+        assert_eq!(calls, Vec::<bool>::new());
+
+        assert!(sync_tray_visibility(&mut added, false, |add| {
+            calls.push(add);
+            true
+        }));
+        assert!(!added);
+        assert_eq!(calls, vec![false]);
+
+        assert!(!sync_tray_visibility(&mut added, true, |_| false));
+        assert!(
+            !added,
+            "failed shell call must not claim the icon was added"
+        );
+    }
 
     #[test]
     fn console_stays_for_diagnostic_invocations() {

@@ -39,6 +39,12 @@ pub trait MatcherSupport {
     fn model_confidence(&self, model_id: &str, text: &str) -> Option<f64>;
     /// Result of the user predicate script, or `None` when it could not run.
     fn predicate_matches(&self, predicate_id: &str, data: &PredicateData) -> Option<bool>;
+    fn extension_matches(&self, _key: &str, _text: &str) -> bool {
+        false
+    }
+    fn extension_action_name(&self, _key: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Deterministic support implementation for tests and offline mode.
@@ -267,6 +273,9 @@ pub fn builtin_case(value: &str) -> Option<&'static BuiltinCase> {
 }
 
 fn builtin_matches(case: &str, text: &str) -> bool {
+    if case == "editor_jump_location" {
+        return crate::location::parse(text).is_some();
+    }
     let Some(index) = BUILTIN_CASES.iter().position(|c| c.value == case) else {
         return false;
     };
@@ -685,13 +694,33 @@ impl MatchContext<'_> {
     }
 
     fn match_rule(&self, rule: &Rule) -> Option<Rule> {
+        if crate::extensions::is_action(&rule.action)
+            && self.support.extension_action_name(&rule.action).is_none()
+        {
+            return None;
+        }
+        if crate::extensions::is_case(&rule.case) {
+            return self
+                .support
+                .extension_matches(&rule.case, self.text)
+                .then(|| {
+                    let mut matched = rule.clone();
+                    matched.case_label = Some(rule.case.clone());
+                    matched
+                });
+        }
         // 1. skip matcher: empty case means "no recognition".
         if rule.case.is_empty() {
             return Some(rule.clone());
         }
 
-        // 2. builtin matcher.
+        // 2. built-in and extension matchers.
         if !self.text.is_empty() {
+            if rule.case == "editor_jump_location" && crate::location::parse(self.text).is_some() {
+                let mut matched = rule.clone();
+                matched.case_label = Some("editor_jump_location".to_string());
+                return Some(matched);
+            }
             if let Some(builtin) = builtin_case(&rule.case) {
                 if builtin_matches(builtin.value, self.text) {
                     let mut matched = rule.clone();
@@ -935,7 +964,10 @@ mod tests {
             "https://example.com",
             "",
         ] {
-            assert!(!builtin_matches("latex", input), "should not match: {input:?}");
+            assert!(
+                !builtin_matches("latex", input),
+                "should not match: {input:?}"
+            );
         }
     }
 

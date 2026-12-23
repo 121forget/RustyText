@@ -38,6 +38,7 @@ pub fn toolbar_label(rule: &Rule) -> String {
         "paste" => "粘贴".into(),
         "open_urls" => "打开链接".into(),
         "open_paths" => "打开路径".into(),
+        "go_to_location" => "跳到编辑器".into(),
         "trim" => "去除首尾空白".into(),
         "ltrim" => "去除左侧空白".into(),
         "rtrim" => "去除右侧空白".into(),
@@ -142,13 +143,29 @@ pub fn plan_delivery(
     app_id: &str,
     support: &dyn MatcherSupport,
 ) -> DeliveryPlan {
-    let Some(group) = config.shortcuts.get(shortcut) else {
-        return DeliveryPlan::Skip(DeliverySkip::NoShortcut);
+    plan_delivery_with_extra(config, shortcut, selection, app_id, support, None)
+}
+
+/// Add a runtime-provided, click-only entry without editing the user's profile.
+/// The caller is responsible for recognizing the selection and choosing the gesture.
+pub fn plan_delivery_with_extra(
+    config: &ConfigFile,
+    shortcut: &str,
+    selection: &str,
+    app_id: &str,
+    support: &dyn MatcherSupport,
+    extra: Option<ToolbarEntry>,
+) -> DeliveryPlan {
+    let fallback = crate::model::Shortcut::default();
+    let group = match config.shortcuts.get(shortcut) {
+        Some(group) => group,
+        None if extra.is_some() => &fallback,
+        None => return DeliveryPlan::Skip(DeliverySkip::NoShortcut),
     };
     if group.disabled {
         return DeliveryPlan::Skip(DeliverySkip::ShortcutDisabled);
     }
-    if group.rules.is_empty() {
+    if group.rules.is_empty() && (extra.is_none() || group.mode != ExecutionMode::Toolbar) {
         return DeliveryPlan::Skip(DeliverySkip::NoRules);
     }
     if crate::js::js_trim(selection).is_empty() {
@@ -158,20 +175,31 @@ pub fn plan_delivery(
     match group.mode {
         ExecutionMode::Toolbar => {
             let matched = match_all(selection, &group.rules, app_id, config, support);
-            if matched.is_empty() {
+            if matched.is_empty() && extra.is_none() {
                 return DeliveryPlan::Skip(DeliverySkip::NoMatchingRule);
             }
             let limit = visible_action_limit(&config.settings);
             if limit == 0 {
                 return DeliveryPlan::Skip(DeliverySkip::NoVisibleActions);
             }
-            let mut matched_entries = matched.into_iter().map(|mut rule| {
-                if rule.icon.is_none() {
-                    rule.icon = configured_rule_icon(config, &rule).map(str::to_string);
-                }
-                ToolbarEntry::from_rule(rule)
-            });
+            let mut matched_entries = matched
+                .into_iter()
+                .filter_map(|mut rule| {
+                    if rule.icon.is_none() {
+                        rule.icon = configured_rule_icon(config, &rule).map(str::to_string);
+                    }
+                    let label = if crate::extensions::is_action(&rule.action) {
+                        support.extension_action_name(&rule.action)
+                    } else {
+                        Some(toolbar_label(&rule))
+                    }?;
+                    Some(ToolbarEntry { rule, label })
+                })
+                .chain(extra);
             let entries: Vec<ToolbarEntry> = matched_entries.by_ref().take(limit).collect();
+            if entries.is_empty() {
+                return DeliveryPlan::Skip(DeliverySkip::NoMatchingRule);
+            }
             let overflow: Vec<ToolbarEntry> = matched_entries.collect();
             DeliveryPlan::Toolbar {
                 shortcut: shortcut.to_string(),
@@ -179,13 +207,31 @@ pub fn plan_delivery(
                 overflow,
             }
         }
-        ExecutionMode::Quiet => match match_one(selection, &group.rules, app_id, config, support) {
-            Some(rule) => DeliveryPlan::Quiet {
-                shortcut: shortcut.to_string(),
-                rule,
-            },
-            None => DeliveryPlan::Skip(DeliverySkip::NoMatchingRule),
-        },
+        ExecutionMode::Quiet => {
+            let eligible;
+            let rules = if group.rules.iter().any(|rule| {
+                rule.action == "go_to_location" || rule.action == "extension-editor-jump"
+            }) {
+                eligible = group
+                    .rules
+                    .iter()
+                    .filter(|rule| {
+                        rule.action != "go_to_location" && rule.action != "extension-editor-jump"
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                &eligible
+            } else {
+                &group.rules
+            };
+            match match_one(selection, rules, app_id, config, support) {
+                Some(rule) => DeliveryPlan::Quiet {
+                    shortcut: shortcut.to_string(),
+                    rule,
+                },
+                None => DeliveryPlan::Skip(DeliverySkip::NoMatchingRule),
+            }
+        }
     }
 }
 
@@ -337,6 +383,47 @@ mod tests {
         assert_eq!(toolbar_label(&rule("b", "", "open_urls")), "打开链接");
         assert_eq!(toolbar_label(&rule("c", "", "searcher-google")), "google");
         assert_eq!(toolbar_label(&rule("d", "", "script-abc")), "script-abc");
+        assert_eq!(
+            toolbar_label(&rule("e", "", "go_to_location")),
+            "跳到编辑器"
+        );
+    }
+
+    #[test]
+    fn runtime_toolbar_entry_is_optional_and_does_not_override_quiet_mode() {
+        let config = crate::config::default_config();
+        let support = crate::matcher::StaticSupport::default();
+        let shortcut = crate::constants::DRAG_SHORTCUT;
+        let plan = |config: &ConfigFile, extra| {
+            plan_delivery_with_extra(
+                config,
+                shortcut,
+                "src/main.rs:42:7",
+                "test.exe",
+                &support,
+                extra,
+            )
+        };
+        let extra = ToolbarEntry {
+            rule: rule("extension", "", "extension-test"),
+            label: "Extension".into(),
+        };
+        assert_eq!(
+            plan(&config, None),
+            DeliveryPlan::Skip(DeliverySkip::NoShortcut)
+        );
+        let DeliveryPlan::Toolbar {
+            entries, overflow, ..
+        } = plan(&config, Some(extra.clone()))
+        else {
+            panic!("runtime entry should work without an existing group");
+        };
+        assert_eq!(entries, vec![extra.clone()]);
+        assert!(overflow.is_empty());
+        let quiet = config_with_rules(ExecutionMode::Quiet, vec![rule("copy", "", "copy")]);
+        assert!(
+            matches!(plan(&quiet, Some(extra)), DeliveryPlan::Quiet { rule, .. } if rule.action == "copy")
+        );
     }
 
     #[test]
@@ -700,5 +787,52 @@ mod tests {
         assert!(!r.contains(9, 20));
         assert!(!r.contains(111, 20));
         assert!(!r.contains(50, 57));
+    }
+
+    #[test]
+    fn quiet_mode_never_runs_go_to_location_even_when_it_matches() {
+        let mut config = crate::config::default_config();
+        // Replace the toolbar group with a quiet one that binds the jump
+        // action to a match-all case, so only the quiet filter prevents it.
+        let shortcut = crate::constants::DRAG_SHORTCUT.to_string();
+        config.shortcuts.insert(
+            shortcut.clone(),
+            crate::model::Shortcut {
+                mode: crate::model::ExecutionMode::Quiet,
+                rules: vec![crate::model::Rule {
+                    id: "quiet-jump".into(),
+                    shortcut: shortcut.clone(),
+                    case: String::new(),
+                    action: "go_to_location".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let support = crate::matcher::StaticSupport::default();
+        let plan = plan_delivery(&config, &shortcut, "src/main.rs:42:7", "test.exe", &support);
+        assert!(matches!(
+            plan,
+            DeliveryPlan::Skip(DeliverySkip::NoMatchingRule)
+        ));
+
+        // A normal quiet action in the same group still runs.
+        config
+            .shortcuts
+            .get_mut(&shortcut)
+            .unwrap()
+            .rules
+            .push(crate::model::Rule {
+                id: "quiet-copy".into(),
+                shortcut: shortcut.clone(),
+                case: String::new(),
+                action: "copy".into(),
+                ..Default::default()
+            });
+        let plan = plan_delivery(&config, &shortcut, "src/main.rs:42:7", "test.exe", &support);
+        match plan {
+            DeliveryPlan::Quiet { rule, .. } => assert_eq!(rule.action, "copy"),
+            other => panic!("expected quiet copy, got {other:?}"),
+        }
     }
 }

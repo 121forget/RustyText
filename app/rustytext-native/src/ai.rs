@@ -1221,8 +1221,10 @@ pub fn run_smoke(timeout_ms: u32) -> i32 {
         base_url: server.base_url(),
         api_key: "sk-smoke-secret".into(),
     });
-    let log_path =
-        std::env::temp_dir().join(format!("rustytext-native-ai-smoke-{}.log", std::process::id()));
+    let log_path = std::env::temp_dir().join(format!(
+        "rustytext-native-ai-smoke-{}.log",
+        std::process::id()
+    ));
     let engine = AiEngine::new(Arc::new(config), log_path.clone(), Arc::new(|| {}));
     let request = PromptRequest {
         prompt_id: "smoke".into(),
@@ -1284,8 +1286,8 @@ pub fn run_smoke(timeout_ms: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
     use rustytext_core::model::CustomProvider;
+    use std::sync::atomic::AtomicUsize;
 
     const SECRET: &str = "rt-test-secret-123456";
     const SSE_DONE: &str = "data: [DONE]\n\n";
@@ -1868,8 +1870,10 @@ mod tests {
         });
         let counter = Arc::new(AtomicUsize::new(0));
         let notify_counter = Arc::clone(&counter);
-        let log_path =
-            std::env::temp_dir().join(format!("rustytext-native-ai-test-{}.log", std::process::id()));
+        let log_path = std::env::temp_dir().join(format!(
+            "rustytext-native-ai-test-{}.log",
+            std::process::id()
+        ));
         let engine = AiEngine::new(
             Arc::new(config),
             log_path.clone(),

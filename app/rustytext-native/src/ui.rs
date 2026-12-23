@@ -15,8 +15,8 @@
 
 mod icons;
 mod palette;
-mod updates;
 pub(crate) mod settings_model;
+mod updates;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -40,8 +40,9 @@ use rustytext_core::ai::{is_builtin_service, resolve_provider, ProviderError, BU
 use rustytext_core::config::{export_config_json, validate_config, ValidationIssue};
 use rustytext_core::constants::{
     POPUP_CORNER_RADIUS_MAX, POPUP_OPACITY_MAX, POPUP_OPACITY_MIN, SETTINGS_CORNER_RADIUS_MAX,
-    SETTINGS_CORNER_RADIUS_MIN, TOOLBAR_CORNER_RADIUS_MAX, TOOLBAR_OPACITY_MAX, TOOLBAR_OPACITY_MIN,
-    TOOLBAR_SCALE_MAX, TOOLBAR_SCALE_MIN, UNIFIED_CORNER_RADIUS_MAX, UNIFIED_CORNER_RADIUS_MIN,
+    SETTINGS_CORNER_RADIUS_MIN, TOOLBAR_CORNER_RADIUS_MAX, TOOLBAR_OPACITY_MAX,
+    TOOLBAR_OPACITY_MIN, TOOLBAR_SCALE_MAX, TOOLBAR_SCALE_MIN, UNIFIED_CORNER_RADIUS_MAX,
+    UNIFIED_CORNER_RADIUS_MIN,
 };
 use rustytext_core::import::{import_detailed, DetailedImportReport, ImportStatus};
 use rustytext_core::model::{
@@ -64,6 +65,7 @@ use settings_model::{
 /// Snapshot passed from the process-owned state into the settings view.
 pub struct SettingsInit {
     pub config: ConfigFile,
+    pub open_extensions: bool,
     pub config_path: String,
     pub version: &'static str,
     /// When set, the window closes itself after this delay (smoke/tests only).
@@ -128,7 +130,10 @@ fn icon_source_element(
 const NAV_GROUPS: [(&str, &[Tab]); 3] = [
     ("自定义识别", &[Tab::Models, Tab::Regexps, Tab::Predicates]),
     ("自定义动作", &[Tab::Prompts, Tab::Scripts, Tab::Searchers]),
-    ("设置", &[Tab::General, Tab::Toolbar, Tab::Services]),
+    (
+        "设置",
+        &[Tab::General, Tab::Toolbar, Tab::Extensions, Tab::Services],
+    ),
 ];
 
 struct ImportPreview {
@@ -161,6 +166,7 @@ impl Banner {
 enum ToggleTarget {
     Enabled,
     AutoStart,
+    ShowInSystemTray,
     ForceGetSelection,
     LongPress,
     IBeamCursor,
@@ -229,6 +235,15 @@ struct SettingsView {
     installed_app_open: bool,
     installed_app_filter: Entity<InputState>,
     installed_app_page: usize,
+    extensions_available_open: bool,
+    extensions_advanced_open: bool,
+    extension_details_open: bool,
+    extension_busy: Option<&'static str>,
+    extension_catalog: Option<Vec<crate::editor_jump::CatalogEntry>>,
+    extension_confirm_uninstall: bool,
+    third_party_details: Option<String>,
+    third_party_remove: Option<String>,
+    extension_status: Option<(String, bool)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -380,7 +395,11 @@ impl SettingsView {
             draft,
             saved: init.config,
             palette: Palette::for_mode(false),
-            tab: Tab::Home,
+            tab: if init.open_extensions {
+                Tab::Extensions
+            } else {
+                Tab::Home
+            },
             inputs: HashMap::new(),
             subs: Vec::new(),
             field_errors: BTreeMap::new(),
@@ -421,6 +440,15 @@ impl SettingsView {
             installed_app_filter: cx
                 .new(|cx| InputState::new(window, cx).placeholder("搜索应用名称")),
             installed_app_page: 0,
+            extensions_available_open: true,
+            extensions_advanced_open: false,
+            extension_details_open: init.open_extensions,
+            extension_busy: None,
+            extension_catalog: None,
+            extension_confirm_uninstall: false,
+            third_party_details: None,
+            third_party_remove: None,
+            extension_status: None,
         };
         view.apply_appearance(window, cx);
         cx.observe_window_appearance(window, |view, window, cx| {
@@ -458,12 +486,11 @@ impl SettingsView {
     fn apply_corner_radius(&mut self, cx: &mut Context<Self>) {
         // Unified radius wins when enabled; otherwise the settings window uses
         // its own radius while toolbar/popup keep their independent values.
-        let radius = px(
-            self.draft
-                .settings
-                .effective_settings_corner_radius()
-                .max(0) as f32,
-        );
+        let radius = px(self
+            .draft
+            .settings
+            .effective_settings_corner_radius()
+            .max(0) as f32);
         self.palette.surface_radius = Some(radius);
         palette::set_kit_corner_radius(cx, Some(radius));
     }
@@ -712,6 +739,9 @@ impl SettingsView {
     }
 
     fn on_field_change(&mut self, key: &str, value: String, cx: &mut Context<Self>) {
+        if key == "general.editor_code_path" && self.draft.settings.automatically_select_editor() {
+            return;
+        }
         if let Some((id, _, _)) = BUILTIN_SERVICES.iter().find(|(_, _, field)| *field == key) {
             self.service_catalogs.remove(*id);
         } else if let Some(index) = key
@@ -746,6 +776,7 @@ impl SettingsView {
         match target {
             ToggleTarget::Enabled => s.enabled = !s.enabled,
             ToggleTarget::AutoStart => s.auto_start = !s.auto_start,
+            ToggleTarget::ShowInSystemTray => s.show_in_system_tray = !s.show_in_system_tray,
             ToggleTarget::ForceGetSelection => s.force_get_selection = !s.force_get_selection,
             ToggleTarget::LongPress => s.long_press = !s.long_press,
             ToggleTarget::IBeamCursor => s.i_beam_cursor = !s.i_beam_cursor,
@@ -812,13 +843,17 @@ impl SettingsView {
 
     /// Label-left / input-right field, used for short values (numbers, names).
     fn field_row(&self, key: &str) -> AnyElement {
+        self.field_row_with_state(key, false)
+    }
+
+    fn field_row_with_state(&self, key: &str, disabled: bool) -> AnyElement {
         let palette = self.palette;
         let label = field_label(key);
         let control = match self.inputs.get(key) {
             Some(entity) => div()
                 .w(px(240.0))
                 .flex_shrink_0()
-                .child(Input::new(entity).w_full())
+                .child(Input::new(entity).w_full().disabled(disabled))
                 .into_any_element(),
             None => div().text_sm().child("（字段未初始化）").into_any_element(),
         };
@@ -1043,8 +1078,8 @@ impl SettingsView {
             if let Some(capture) = self.capture.as_mut() {
                 capture.mouse_origin = None;
             }
-            let display =
-                mouse_shortcut_label(rustytext_core::constants::DRAG_SHORTCUT).unwrap_or("鼠标拖拽");
+            let display = mouse_shortcut_label(rustytext_core::constants::DRAG_SHORTCUT)
+                .unwrap_or("鼠标拖拽");
             self.accept_capture_shortcut(
                 rustytext_core::constants::DRAG_SHORTCUT.to_string(),
                 display,
@@ -1064,8 +1099,8 @@ impl SettingsView {
         let dx = event.position.x.as_f32() - ox;
         let dy = event.position.y.as_f32() - oy;
         if dx * dx + dy * dy >= DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX {
-            let display =
-                mouse_shortcut_label(rustytext_core::constants::DRAG_SHORTCUT).unwrap_or("鼠标拖拽");
+            let display = mouse_shortcut_label(rustytext_core::constants::DRAG_SHORTCUT)
+                .unwrap_or("鼠标拖拽");
             self.accept_capture_shortcut(
                 rustytext_core::constants::DRAG_SHORTCUT.to_string(),
                 display,
@@ -1094,8 +1129,9 @@ impl SettingsView {
                 );
             }
             n if n >= 3 => {
-                let display = mouse_shortcut_label(rustytext_core::constants::TRIPLE_CLICK_SHORTCUT)
-                    .unwrap_or("鼠标三击");
+                let display =
+                    mouse_shortcut_label(rustytext_core::constants::TRIPLE_CLICK_SHORTCUT)
+                        .unwrap_or("鼠标三击");
                 self.accept_capture_shortcut(
                     rustytext_core::constants::TRIPLE_CLICK_SHORTCUT.to_string(),
                     display,
@@ -1328,6 +1364,14 @@ impl SettingsView {
         }
     }
 
+    // -- async native path prompts ------------------------------------------
+    //
+    // GPUI callbacks must never block in a synchronous Win32 common dialog:
+    // GetOpenFileNameW on the UI thread freezes rendering and crashed the
+    // process when settings changed (e.g. 自动探测 → 选择 Code.exe). Use the
+    // platform's asynchronous dialog, which runs on its own worker thread with
+    // the active window as owner.
+
     // -- import / export -----------------------------------------------------
 
     fn export_to_file(&mut self, cx: &mut Context<Self>) {
@@ -1356,14 +1400,14 @@ impl SettingsView {
                 return;
             }
         };
-        let Some(path) =
-            crate::credential_store::pick_save_json("导出 RustyText 配置", "rustytext-config.json")
-        else {
-            return;
-        };
-        match crate::credential_store::write_text_file(&path, &json) {
-            Ok(()) => {
-                self.banner = Some(Banner::ok(format!(
+        let dir = std::env::temp_dir();
+        let receiver = cx.prompt_for_new_path(&dir, Some("rustytext-config.json"));
+        cx.spawn(async move |view, cx| {
+            let Some(path) = receiver.await.ok().and_then(|result| result.ok().flatten()) else {
+                return;
+            };
+            let outcome = match crate::credential_store::write_text_file(&path, &json) {
+                Ok(()) => Banner::ok(format!(
                     "已导出到 {}（{}）",
                     path.display(),
                     if include_secrets {
@@ -1371,61 +1415,99 @@ impl SettingsView {
                     } else {
                         "已脱敏，不含密钥"
                     }
-                )));
-            }
-            Err(err) => self.banner = Some(Banner::err(format!("导出失败：{err}"))),
-        }
-        cx.notify();
+                )),
+                Err(err) => Banner::err(format!("导出失败：{err}")),
+            };
+            let _ = view.update(cx, |this, cx| {
+                this.banner = Some(outcome);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn pick_import_file(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = crate::credential_store::pick_open_json("选择要导入的配置 JSON") else {
-            return;
-        };
-        let text = match crate::credential_store::read_text_file(&path) {
-            Ok(text) => text,
-            Err(err) => {
-                self.banner = Some(Banner::err(format!("读取导入文件失败：{err}")));
-                cx.notify();
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择要导入的配置 JSON".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let Some(path) = receiver
+                .await
+                .ok()
+                .and_then(|result| result.ok().flatten())
+                .and_then(|mut paths| paths.drain(..).next())
+            else {
                 return;
-            }
-        };
-        match import_detailed(&text) {
-            Ok(report) => {
-                let summary = report.summary();
-                self.banner = Some(Banner::ok(format!(
-                    "已生成导入报告，尚未修改当前配置：{summary}"
-                )));
-                self.import_preview = Some(ImportPreview {
-                    path: path.display().to_string(),
-                    report,
-                });
-            }
-            Err(err) => {
-                self.banner = Some(Banner::err(format!("无法导入：{err}")));
-                self.import_preview = None;
-            }
-        }
-        cx.notify();
+            };
+            let outcome: Result<Option<ImportPreview>, Banner> =
+                match crate::credential_store::read_text_file(&path) {
+                    Ok(text) => match import_detailed(&text) {
+                        Ok(report) => Ok(Some(ImportPreview {
+                            path: path.display().to_string(),
+                            report,
+                        })),
+                        Err(err) => Err(Banner::err(format!("无法导入：{err}"))),
+                    },
+                    Err(err) => Err(Banner::err(format!("读取导入文件失败：{err}"))),
+                };
+            let _ = view.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Some(preview)) => {
+                        let summary = preview.report.summary();
+                        this.banner = Some(Banner::ok(format!(
+                            "已生成导入报告，尚未修改当前配置：{summary}"
+                        )));
+                        this.import_preview = Some(preview);
+                    }
+                    Ok(None) => {}
+                    Err(banner) => {
+                        this.banner = Some(banner);
+                        this.import_preview = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // -- application icon / installed applications --------------------------
 
     fn pick_app_icon(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = crate::credential_store::pick_open_icon("选择应用图标（.ico）") else {
-            return;
-        };
-        let selected = path.to_string_lossy().into_owned();
-        if selected.len() > 4096 || !selected.to_ascii_lowercase().ends_with(".ico") {
-            self.banner = Some(Banner::err("仅支持路径长度不超过 4096 的 .ico 图标文件"));
-            cx.notify();
-            return;
-        }
-        self.draft.settings.app_icon_path = selected.clone();
-        self.banner = Some(Banner::ok(format!(
-            "已选择图标：{selected}；保存后应用到托盘图标"
-        )));
-        cx.notify();
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择应用图标（.ico）".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let Some(path) = receiver
+                .await
+                .ok()
+                .and_then(|result| result.ok().flatten())
+                .and_then(|mut paths| paths.drain(..).next())
+            else {
+                return;
+            };
+            let selected = path.to_string_lossy().into_owned();
+            let outcome =
+                if selected.len() > 4096 || !selected.to_ascii_lowercase().ends_with(".ico") {
+                    Banner::err("仅支持路径长度不超过 4096 的 .ico 图标文件")
+                } else {
+                    Banner::ok(format!("已选择图标：{selected}；保存后应用到托盘图标"))
+                };
+            let _ = view.update(cx, |this, cx| {
+                if selected.len() <= 4096 && selected.to_ascii_lowercase().ends_with(".ico") {
+                    this.draft.settings.app_icon_path = selected.clone();
+                }
+                this.banner = Some(outcome);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn clear_app_icon(&mut self, cx: &mut Context<Self>) {
@@ -1434,54 +1516,178 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn custom_icon_id_from_dialog(title: &str) -> Result<String, String> {
-        let Some(path) = crate::credential_store::pick_open_action_icon(title) else {
-            return Err(String::new());
-        };
-        let selected = path.to_string_lossy().into_owned();
-        let id = rustytext_core::constants::custom_icon_id(&selected);
-        rustytext_core::constants::validate_icon_id(&id).map(|_| id)
+    fn set_draft_field(
+        &mut self,
+        key: &str,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_field_change(key, value.clone(), cx);
+        if let Some(input) = self.inputs.get(key) {
+            input.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+    }
+
+    fn pick_editor_project(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择包含源文件的项目目录".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let Some(path) = receiver
+                .await
+                .ok()
+                .and_then(|result| result.ok().flatten())
+                .and_then(|mut paths| paths.drain(..).next())
+            else {
+                return;
+            };
+            let selected = path.to_string_lossy().into_owned();
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.set_draft_field("general.editor_project_path", selected.clone(), window, cx);
+                this.banner = Some(Banner::ok(format!(
+                    "已选择项目目录：{selected}；保存后生效"
+                )));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_editor_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_draft_field("general.editor_project_path", String::new(), window, cx);
+        self.banner = Some(Banner::ok("已清除项目目录，保存后生效"));
+        cx.notify();
+    }
+
+    fn pick_jump_editor(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft.settings.automatically_select_editor() {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择受支持的编辑器程序".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let Some(path) = receiver.await.ok().and_then(|result| result.ok().flatten()).and_then(|paths| paths.into_iter().next()) else {
+                return;
+            };
+            let editor_label = crate::editor_jump::editor_label(&path);
+            let selected = path.to_string_lossy().into_owned();
+            let _ = view.update_in(cx, |this, window, cx| {
+                if this.draft.settings.automatically_select_editor() {
+                    return;
+                }
+                if let Some(label) = editor_label {
+                    this.set_draft_field("general.editor_code_path", selected, window, cx);
+                    this.banner = Some(Banner::ok(format!("已选择 {label}；保存后生效")));
+                } else {
+                    this.banner = Some(Banner::err(
+                        "请选择 Code.exe、Code - Insiders.exe、VSCodium.exe、devenv.exe、notepad++.exe 或 subl.exe。",
+                    ));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_jump_editor_mode(&mut self, cx: &mut Context<Self>) {
+        let enabled = !self.draft.settings.automatically_select_editor();
+        self.draft.settings.editor_auto_select = Some(enabled);
+        self.banner = Some(Banner::ok(if enabled {
+            "已开启自动选择；保存后生效"
+        } else {
+            "已切换为手动选择；保存后生效"
+        }));
+        cx.notify();
     }
 
     fn pick_custom_action_icon(&mut self, name: &str, index: usize, cx: &mut Context<Self>) {
-        let id = match Self::custom_icon_id_from_dialog("选择按钮图标") {
-            Ok(id) => id,
-            Err(message) if message.is_empty() => return,
-            Err(message) => {
-                self.banner = Some(Banner::err(format!("无法使用该图标：{message}")));
-                cx.notify();
-                return;
-            }
-        };
-        self.mutate_rule(name, index, |rule| {
-            rule.icon = Some(id);
+        let name = name.to_string();
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择按钮图标".into()),
         });
-        self.icon_picker = None;
-        self.banner = Some(Banner::ok(
-            "已选择自定义图标；保存后应用到对应按钮",
-        ));
-        cx.notify();
+        cx.spawn(async move |view, cx| {
+            let Some(path) = receiver
+                .await
+                .ok()
+                .and_then(|result| result.ok().flatten())
+                .and_then(|mut paths| paths.drain(..).next())
+            else {
+                return;
+            };
+            let selected = path.to_string_lossy().into_owned();
+            let id = rustytext_core::constants::custom_icon_id(&selected);
+            let id = match rustytext_core::constants::validate_icon_id(&id).map(|_| id) {
+                Ok(id) => id,
+                Err(err) => {
+                    let _ = view.update(cx, |this, cx| {
+                        this.banner = Some(Banner::err(format!("无法使用该图标：{err}")));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let _ = view.update(cx, |this, cx| {
+                this.mutate_rule(&name, index, |rule| {
+                    rule.icon = Some(id);
+                });
+                this.icon_picker = None;
+                this.banner = Some(Banner::ok("已选择自定义图标；保存后应用到对应按钮"));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn pick_custom_prompt_icon(&mut self, index: usize, cx: &mut Context<Self>) {
-        let id = match Self::custom_icon_id_from_dialog("选择按钮图标") {
-            Ok(id) => id,
-            Err(message) if message.is_empty() => return,
-            Err(message) => {
-                self.banner = Some(Banner::err(format!("无法使用该图标：{message}")));
-                cx.notify();
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择按钮图标".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let Some(path) = receiver
+                .await
+                .ok()
+                .and_then(|result| result.ok().flatten())
+                .and_then(|mut paths| paths.drain(..).next())
+            else {
                 return;
-            }
-        };
-        if let Some(prompt) = self.draft.prompts.get_mut(index) {
-            prompt.icon = Some(id);
-            self.issues.clear();
-            self.prompt_picker = None;
-            self.banner = Some(Banner::ok(
-                "已选择自定义图标；保存后应用到对应按钮",
-            ));
-        }
-        cx.notify();
+            };
+            let selected = path.to_string_lossy().into_owned();
+            let id = rustytext_core::constants::custom_icon_id(&selected);
+            let id = match rustytext_core::constants::validate_icon_id(&id).map(|_| id) {
+                Ok(id) => id,
+                Err(err) => {
+                    let _ = view.update(cx, |this, cx| {
+                        this.banner = Some(Banner::err(format!("无法使用该图标：{err}")));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let _ = view.update(cx, |this, cx| {
+                if let Some(prompt) = this.draft.prompts.get_mut(index) {
+                    prompt.icon = Some(id);
+                    this.issues.clear();
+                    this.prompt_picker = None;
+                    this.banner = Some(Banner::ok("已选择自定义图标；保存后应用到对应按钮"));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn toggle_installed_apps(&mut self, cx: &mut Context<Self>) {
@@ -1560,6 +1766,7 @@ impl SettingsView {
         let long_press = self.draft.settings.long_press;
         let ibeam = self.draft.settings.i_beam_cursor;
         let auto_start = self.draft.settings.auto_start;
+        let show_in_system_tray = self.draft.settings.show_in_system_tray;
         let card_listen = card(palette, Theme::global(cx))
             .child(section_title(palette, "运行与划词"))
             .child(settings_subheading(palette, "划词监听"))
@@ -1608,7 +1815,15 @@ impl SettingsView {
                 auto_start,
                 ToggleTarget::AutoStart,
                 cx,
-            ));
+            ))
+            .child(self.toggle_control(
+                "toggle-system-tray",
+                "在系统托盘显示",
+                show_in_system_tray,
+                ToggleTarget::ShowInSystemTray,
+                cx,
+            ))
+            .child(self.hint("关闭后将移除通知区域图标；设置窗口仍可通过应用启动入口重新打开。"));
 
         let (cap, path) = match self.history.as_ref() {
             Some(history) => (history.cap(), history.path().display().to_string()),
@@ -1653,6 +1868,697 @@ impl SettingsView {
             .child(card_blacklist)
             .child(self.config_card(cx))
             .child(card_history)
+            .into_any_element()
+    }
+
+    fn extension_job(
+        &mut self,
+        label: &'static str,
+        job: impl FnOnce() -> Result<(), String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.extension_busy = Some(label);
+        self.extension_status = None;
+        let (send, receive) = tokio::sync::oneshot::channel();
+        if let Err(err) = std::thread::Builder::new()
+            .name("rustytext-extension".into())
+            .spawn(move || {
+                let _ = send.send(job());
+            })
+        {
+            self.extension_busy = None;
+            self.extension_status = Some((format!("无法开始操作：{err}"), true));
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |view, cx| {
+            let result = receive
+                .await
+                .unwrap_or_else(|_| Err("扩展操作意外中断。".into()));
+            let _ = view.update(cx, |this, cx| {
+                this.extension_busy = None;
+                this.extension_status = Some(match result {
+                    Ok(()) => {
+                        this.extension_details_open = crate::editor_jump::installed().is_some();
+                        ("操作成功，扩展状态已更新。".into(), false)
+                    }
+                    Err(err) => (format!("操作失败：{err}"), true),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn pick_extension_package(&mut self, cx: &mut Context<Self>) {
+        if self.extension_busy.is_some() {
+            return;
+        }
+        self.extension_status = None;
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 RustyText 扩展包（.rtxext）".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let selected = paths
+                .await
+                .ok()
+                .and_then(|result| result.ok().flatten())
+                .and_then(|paths| paths.into_iter().next());
+            let _ = view.update(cx, |this, cx| {
+                if let Some(path) = selected.filter(|_| this.extension_busy.is_none()) {
+                    this.extensions_available_open = false;
+                    this.extension_job(
+                        "正在安装…",
+                        move || crate::third_party_extensions::install_file(&path),
+                        cx,
+                    );
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn read_extension_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.extension_busy.is_some() {
+            return;
+        }
+        self.extension_busy = Some("正在读取 GitHub 扩展列表…");
+        self.extension_status = None;
+        let (send, receive) = tokio::sync::oneshot::channel();
+        if let Err(err) = std::thread::Builder::new()
+            .name("rustytext-extension-catalog".into())
+            .spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|err| err.to_string())
+                    .and_then(|rt| rt.block_on(crate::editor_jump::read_catalog()));
+                let _ = send.send(result);
+            })
+        {
+            self.extension_busy = None;
+            self.extension_status = Some((format!("读取失败：{err}"), true));
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |view, cx| {
+            let result = receive
+                .await
+                .unwrap_or_else(|_| Err("读取意外中断。".into()));
+            let _ = view.update(cx, |this, cx| {
+                this.extension_busy = None;
+                match result {
+                    Ok((entries, warning)) => {
+                        this.extension_catalog = Some(entries);
+                        this.extension_status = warning.map(|message| (message, true));
+                    }
+                    Err(err) => this.extension_status = Some((format!("读取失败：{err}"), true)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn third_party_extension_row(
+        &self,
+        info: crate::third_party_extensions::Info,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::third_party_extensions as local;
+        let palette = self.palette;
+        let details = self.third_party_details.as_deref() == Some(info.id.as_str());
+        let removing = self.third_party_remove.as_deref() == Some(info.id.as_str());
+        let id = info.id.clone();
+        let toggle_id = id.clone();
+        let remove_id = id.clone();
+        let confirm_id = id.clone();
+        let enabled = info.enabled;
+        let icon = |key: &str, label: &'static str, glyph: AppIcon, disabled| {
+            Button::new(SharedString::from(format!("third-party-{key}-{id}")))
+                .ghost()
+                .size(px(32.0))
+                .px_0()
+                .tooltip(label)
+                .accessibility_label(label)
+                .disabled(disabled)
+                .child(glyph.svg(17.0, rgb(palette.text)))
+        };
+        let details_id = id.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(section_title(palette, &info.name))
+                            .child(self.hint(&format!(
+                                "{} · {} · 本地扩展",
+                                if enabled { "已启用" } else { "已禁用" },
+                                info.version
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(
+                                icon("details", "扩展详情", AppIcon::More, false)
+                                    .aria_selected(details)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.third_party_details =
+                                            (!details).then(|| details_id.clone());
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                icon(
+                                    "toggle",
+                                    if enabled {
+                                        "禁用扩展"
+                                    } else {
+                                        "启用扩展"
+                                    },
+                                    if enabled {
+                                        AppIcon::Check
+                                    } else {
+                                        AppIcon::Plus
+                                    },
+                                    busy,
+                                )
+                                .aria_selected(enabled)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        let id = toggle_id.clone();
+                                        this.extension_job(
+                                            "正在更新状态…",
+                                            move || local::set_enabled(&id, !enabled),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(icon("remove", "卸载扩展", AppIcon::Trash, busy).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.third_party_remove =
+                                        (!removing).then(|| remove_id.clone());
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+            .when(details, |row| {
+                row.child(self.hint(&format!(
+                    "扩展 ID：{id} · {} 项识别 · {} 项动作",
+                    info.recognitions, info.actions
+                )))
+                .child(self.hint(
+                    "启用后可在「识别」和「动作」的「扩展」分组选择可用条目。此类扩展仅处理文本。",
+                ))
+            })
+            .when(removing, |row| {
+                row.child(self.hint("卸载后，引用此扩展的规则会保留，但不再触发。"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "third-party-confirm-{id}"
+                                )))
+                                .outline()
+                                .label("确认卸载")
+                                .disabled(busy)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        let id = confirm_id.clone();
+                                        this.third_party_remove = None;
+                                        this.extension_job(
+                                            "正在卸载…",
+                                            move || local::uninstall(&id),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("third-party-cancel-{id}")))
+                                    .ghost()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.third_party_remove = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+            })
+            .into_any_element()
+    }
+
+    fn extensions_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::editor_jump as extension;
+        let palette = self.palette;
+        let installed = extension::installed();
+        let busy = self.extension_busy.is_some();
+        let show_available = self.extensions_available_open;
+        let tab =
+            |id, label, selected| Button::new(id).ghost().label(label).aria_selected(selected);
+        let icon_button = |id, label, icon: AppIcon, disabled| {
+            Button::new(id)
+                .ghost()
+                .size(px(32.0))
+                .px_0()
+                .tooltip(label)
+                .accessibility_label(label)
+                .disabled(disabled)
+                .child(icon.svg(17.0, rgb(palette.text)))
+        };
+        let mut content =
+            card(palette, Theme::global(cx)).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(section_title(palette, "扩展管理"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                tab("extensions-show-installed", "已安装", !show_available)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.extensions_available_open = false;
+                                        this.extension_confirm_uninstall = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                tab("extensions-show-available", "可安装", show_available)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.extensions_available_open = true;
+                                        this.extension_confirm_uninstall = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        if show_available {
+            content = content.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        self.hint("点击「读取列表」，从 RustyText 的 GitHub 仓库获取可安装扩展。"),
+                    )
+                    .child(
+                        Button::new("read-extension-list")
+                            .outline()
+                            .label(
+                                if self.extension_catalog.is_none()
+                                    && self
+                                        .extension_status
+                                        .as_ref()
+                                        .is_some_and(|(_, failed)| *failed)
+                                {
+                                    "重试"
+                                } else {
+                                    "读取列表"
+                                },
+                            )
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.read_extension_catalog(cx)),
+                            ),
+                    ),
+            );
+            if let Some(entries) = &self.extension_catalog {
+                if entries.is_empty() {
+                    content = content.child(self.hint("仓库暂无适用于当前版本和架构的扩展。"));
+                } else if installed.is_some() {
+                    content = content
+                        .child(self.hint("跳到编辑器已安装；如需安装其他版本，请先卸载当前扩展。"));
+                } else {
+                    for entry in entries {
+                        let download = entry.clone();
+                        content = content.child(
+                            div().flex().items_center().justify_between().gap_3()
+                                .child(div().flex().flex_col().gap_1()
+                                    .child(section_title(palette, &entry.name))
+                                    .child(div().text_xs().text_color(rgb(palette.muted))
+                                        .child(format!("版本 {} · GitHub", entry.version))))
+                                .child(div().flex().items_center().gap_1().flex_shrink_0()
+                                    .child(icon_button("available-extension-details", "扩展详情", AppIcon::More, false)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.extension_details_open = !this.extension_details_open;
+                                            cx.notify();
+                                        })))
+                                    .child(icon_button("download-extension", "下载并安装", AppIcon::Import, busy)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let download = download.clone();
+                                            this.extension_job("正在从 GitHub 下载并安装…", move || {
+                                                let rt = tokio::runtime::Builder::new_current_thread()
+                                                    .enable_all().build().map_err(|err| err.to_string())?;
+                                                rt.block_on(extension::download_and_install(download))
+                                            }, cx);
+                                        })))),
+                        );
+                        if self.extension_details_open {
+                            content = content.child(self.hint(&entry.description));
+                        }
+                    }
+                }
+            }
+        } else if let Some(info) = installed {
+            let state = if info.enabled {
+                "已启用"
+            } else {
+                "已禁用"
+            };
+            let source = if info.legacy {
+                "旧版安装包"
+            } else {
+                extension::VERSION
+            };
+            content = content.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(section_title(palette, "跳到编辑器"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(palette.muted))
+                                    .child(format!("{state} · {source}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(
+                                icon_button(
+                                    "installed-extension-details",
+                                    "扩展详情",
+                                    AppIcon::More,
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.extension_details_open = !this.extension_details_open;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                icon_button(
+                                    "toggle-extension",
+                                    if info.enabled {
+                                        "禁用扩展"
+                                    } else {
+                                        "启用扩展"
+                                    },
+                                    if info.enabled {
+                                        AppIcon::Check
+                                    } else {
+                                        AppIcon::Plus
+                                    },
+                                    busy,
+                                )
+                                .aria_selected(info.enabled)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.extension_job(
+                                            "正在更新状态…",
+                                            move || {
+                                                extension::set_enabled(!info.enabled)
+                                                    .map_err(|err| err.to_string())
+                                            },
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(
+                                icon_button("remove-extension", "卸载扩展", AppIcon::Trash, busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.extension_confirm_uninstall =
+                                            !this.extension_confirm_uninstall;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+            if self.extension_confirm_uninstall {
+                content = content
+                    .child(self.hint("卸载仅移除扩展文件；编辑器和项目目录设置会保留。"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new("confirm-extension-removal")
+                                    .outline()
+                                    .label("确认卸载")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.extension_confirm_uninstall = false;
+                                        this.extension_job(
+                                            "正在卸载…",
+                                            || {
+                                                extension::uninstall()
+                                                    .map_err(|err| err.to_string())
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("cancel-extension-removal")
+                                    .ghost()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.extension_confirm_uninstall = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+            }
+            if self.extension_details_open {
+                content = content.child(self.editor_jump_details(cx));
+                let enabled = self.draft.settings.editor_jump_toolbar_auto_add;
+                content = content.child(div().flex().items_center().justify_between().gap_3()
+                    .child(div().flex().flex_col().gap_1()
+                        .child(section_title(palette, "拖拽工具栏自动追加"))
+                        .child(div().text_xs().text_color(rgb(palette.muted))
+                            .child("自动识别文件位置并追加跳转按钮；关闭后仍可在规则中绑定扩展动作。")))
+                    .child(Button::new("toggle-editor-jump-toolbar-auto-add")
+                        .label(if enabled { "已开启" } else { "已关闭" })
+                        .aria_selected(enabled)
+                        .when(enabled, |button| button.primary())
+                        .when(!enabled, |button| button.outline())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.draft.settings.editor_jump_toolbar_auto_add = !this.draft.settings.editor_jump_toolbar_auto_add;
+                            this.issues.clear();
+                            this.banner = None;
+                            cx.notify();
+                        }))));
+            }
+        } else if crate::third_party_extensions::installed().is_empty() {
+            content = content.child(self.hint(
+                "当前没有已安装扩展。可切换到「可安装」下载，或在高级设置中安装本地扩展包。",
+            ));
+        }
+        if !show_available {
+            for info in crate::third_party_extensions::installed() {
+                content = content.child(self.third_party_extension_row(info, busy, cx));
+            }
+        }
+        content = content.child(
+            self.hint("如果希望增加内置功能之外的文本识别或处理动作，可以自行添加第三方扩展。"),
+        );
+
+        let mut advanced = card(palette, Theme::global(cx)).child(
+            Button::new("extensions-advanced")
+                .ghost()
+                .w_full()
+                .justify_start()
+                .child(
+                    if self.extensions_advanced_open {
+                        AppIcon::ChevronDown
+                    } else {
+                        AppIcon::ChevronRight
+                    }
+                    .svg(16.0, rgb(palette.muted)),
+                )
+                .label("高级设置")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.extensions_advanced_open = !this.extensions_advanced_open;
+                    cx.notify();
+                })),
+        );
+        if self.extensions_advanced_open {
+            advanced = advanced
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            button_with_icon(
+                                palette,
+                                "extension-github",
+                                AppIcon::GitHub,
+                                "GitHub 下载页",
+                                false,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !crate::platform::open_target(extension::DOWNLOAD_PAGE) {
+                                    this.extension_status =
+                                        Some(("无法打开 GitHub 下载页。".into(), true));
+                                    cx.notify();
+                                }
+                            })),
+                        )
+                        .child(
+                            Button::new("extension-local")
+                                .outline()
+                                .label("安装本地扩展包…")
+                                .child(AppIcon::FolderOpen.svg(16.0, rgb(palette.text)))
+                                .disabled(busy)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.pick_extension_package(cx)),
+                                ),
+                        ),
+                )
+                .child(
+                    self.hint("仅从可信来源选择 .rtxext 文件。扩展启用后会通过辅助程序执行跳转。"),
+                );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when_some(self.extension_busy, |body, label| {
+                body.child(self.hint(label))
+            })
+            .when_some(self.extension_status.as_ref(), |body, (label, failed)| {
+                body.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(if *failed {
+                            palette.error
+                        } else {
+                            palette.text_soft
+                        }))
+                        .child(label.clone()),
+                )
+            })
+            .child(content)
+            .child(advanced)
+            .into_any_element()
+    }
+
+    fn editor_jump_details(&self, cx: &Context<Self>) -> AnyElement {
+        let palette = self.palette;
+        let card_editor = div().flex().flex_col().gap_3();
+        let auto_select = self.draft.settings.automatically_select_editor();
+        let auto_button = Button::new("toggle-editor-auto-select")
+            .label(if auto_select {
+                "自动选择：已开启"
+            } else {
+                "自动选择：已关闭"
+            })
+            .aria_selected(auto_select);
+        let auto_button = if auto_select {
+            auto_button.primary()
+        } else {
+            auto_button.outline()
+        };
+        card_editor
+            .child(self.hint(
+                "用鼠标拖选 文件:行[:列]（例如 Program.cs:10:27），再点击工具栏的「跳到编辑器」。相对路径优先从划词来源定位；识别不到时使用下方设置的项目目录。",
+            ))
+            .child(self.field_row("general.editor_project_path"))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .self_start()
+                    .child(
+                        button_with_icon(
+                            palette,
+                            "pick-editor-project",
+                            AppIcon::FolderOpen,
+                            "选择项目目录…",
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.pick_editor_project(window, cx))),
+                    )
+                    .child(
+                        button(palette, "clear-editor-project", "清除", false).on_click(
+                            cx.listener(|this, _, window, cx| this.clear_editor_project(window, cx)),
+                        ),
+                    ),
+            )
+            .child(self.field_row_with_state("general.editor_code_path", auto_select))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .self_start()
+                    .child(auto_button.on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_jump_editor_mode(cx);
+                    })))
+                    .child(
+                        Button::new("pick-editor-code")
+                            .label("选择编辑器…")
+                            .outline()
+                            .disabled(auto_select)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pick_jump_editor(window, cx);
+                            })),
+                    ),
+            )
+            .child(self.hint(if auto_select {
+                "跳转时优先使用受支持的来源编辑器，再查找常见安装目录。关闭自动选择后可手动指定。"
+            } else {
+                "输入或浏览选择目标编辑器的程序路径。"
+            }))
             .into_any_element()
     }
 
@@ -1805,17 +2711,16 @@ impl SettingsView {
             toolbar_card =
                 toolbar_card.child(self.appearance_picker_panel(AppearancePicker::ActionCount, cx));
         }
-        toolbar_card =
-            toolbar_card
-                .child(appearance_divider(palette))
-                .child(self.slider_row(
-                    "toolbar.size",
-                    "工具栏大小",
-                    format!("{}%", s.toolbar_scale),
-                    Some("按缩放比例连续调节工具栏尺寸，100% 为默认大小"),
-                    &["60%", "100%", "200%"],
-                    false,
-                ));
+        toolbar_card = toolbar_card
+            .child(appearance_divider(palette))
+            .child(self.slider_row(
+                "toolbar.size",
+                "工具栏大小",
+                format!("{}%", s.toolbar_scale),
+                Some("按缩放比例连续调节工具栏尺寸，100% 为默认大小"),
+                &["60%", "100%", "200%"],
+                false,
+            ));
         toolbar_card =
             toolbar_card
                 .child(appearance_divider(palette))
@@ -1937,16 +2842,13 @@ impl SettingsView {
 
         let app_icon_card = card(palette, Theme::global(cx))
             .child(section_title(palette, "应用图标"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(palette.text))
-                    .child(if s.app_icon_path.is_empty() {
-                        "默认（内置图标）".to_string()
-                    } else {
-                        s.app_icon_path.clone()
-                    }),
-            )
+            .child(div().text_sm().text_color(rgb(palette.text)).child(
+                if s.app_icon_path.is_empty() {
+                    "默认（内置图标）".to_string()
+                } else {
+                    s.app_icon_path.clone()
+                },
+            ))
             .child(self.hint(
                 "选择本地 ICO 图标作为托盘图标；保存后立即生效。恢复默认会重新使用内置图标。",
             ))
@@ -1967,13 +2869,13 @@ impl SettingsView {
                         .on_click(cx.listener(|this, _, _, cx| this.pick_app_icon(cx))),
                     )
                     .child(
-                        button(palette, "clear-app-icon", "恢复默认", false).on_click(
-                            cx.listener(|this, _, _, cx| {
+                        button(palette, "clear-app-icon", "恢复默认", false).on_click(cx.listener(
+                            |this, _, _, cx| {
                                 if !this.draft.settings.app_icon_path.is_empty() {
                                     this.clear_app_icon(cx);
                                 }
-                            }),
-                        ),
+                            },
+                        )),
                     ),
             );
 
@@ -2377,9 +3279,9 @@ impl SettingsView {
             .gap_2()
             .child(Input::new(&self.installed_app_filter).w_full());
         if filtered.is_empty() {
-            panel = panel.child(self.hint(
-                "没有匹配的应用；可更换关键词，或直接在上方输入框手动填写通配符规则。",
-            ));
+            panel = panel.child(
+                self.hint("没有匹配的应用；可更换关键词，或直接在上方输入框手动填写通配符规则。"),
+            );
         }
         for (index, app) in filtered[start..end].iter().enumerate() {
             let name = app.name.clone();
@@ -3263,56 +4165,52 @@ impl SettingsView {
                 .svg(22.0, rgb(palette.muted))
                 .into_any_element(),
         };
-        row = row.child(
-            div()
-                .id(format!("icon-pick-{name}-{index}-custom"))
-                .w(px(92.0))
-                .h(px(64.0))
-                .rounded_md()
-                .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
-                .bg(rgb(if custom_selected {
-                    palette.accent_soft
-                } else {
-                    palette.surface
-                }))
-                .border_1()
-                .border_color(rgb(if custom_selected {
-                    palette.accent
-                } else {
-                    palette.track_off
-                }))
-                .cursor_pointer()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_1()
-                .child(custom_preview)
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(palette.muted))
-                        .child(if custom_selected {
+        row =
+            row.child(
+                div()
+                    .id(format!("icon-pick-{name}-{index}-custom"))
+                    .w(px(92.0))
+                    .h(px(64.0))
+                    .rounded_md()
+                    .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
+                    .bg(rgb(if custom_selected {
+                        palette.accent_soft
+                    } else {
+                        palette.surface
+                    }))
+                    .border_1()
+                    .border_color(rgb(if custom_selected {
+                        palette.accent
+                    } else {
+                        palette.track_off
+                    }))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .child(custom_preview)
+                    .child(div().text_xs().text_color(rgb(palette.muted)).child(
+                        if custom_selected {
                             "自定义图标"
                         } else {
                             "上传图标"
-                        }),
-                )
-                .on_click(cx.listener({
-                    let name = name.to_string();
-                    move |this, _, _, cx| {
-                        this.pick_custom_action_icon(&name, index, cx);
-                    }
-                })),
-        );
-        panel = panel
-            .child(row)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(palette.muted))
-                    .child("上传图标支持 SVG、PNG、ICO 格式"),
+                        },
+                    ))
+                    .on_click(cx.listener({
+                        let name = name.to_string();
+                        move |this, _, _, cx| {
+                            this.pick_custom_action_icon(&name, index, cx);
+                        }
+                    })),
             );
+        panel = panel.child(row).child(
+            div()
+                .text_xs()
+                .text_color(rgb(palette.muted))
+                .child("上传图标支持 SVG、PNG、ICO 格式"),
+        );
         panel.into_any_element()
     }
 
@@ -3920,8 +4818,8 @@ impl SettingsView {
                 false,
             )
             .on_click(cx.listener(|this, _, _, cx| {
-                this.prompt_picker = (this.prompt_picker != Some(PromptPicker::Icon))
-                    .then_some(PromptPicker::Icon);
+                this.prompt_picker =
+                    (this.prompt_picker != Some(PromptPicker::Icon)).then_some(PromptPicker::Icon);
                 cx.notify();
             }))
             .into_any_element()
@@ -5091,11 +5989,7 @@ impl SettingsView {
                             .child(div().flex_shrink_0().child(check)),
                     )
                     .when_some(status, |card, status| {
-                        let mut row = div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(self.hint(&status));
+                        let mut row = div().flex().flex_col().gap_2().child(self.hint(&status));
                         if matches!(&self.update_check, UpdateCheck::Finished(Ok(Some(_)))) {
                             row = row.child(
                                 text_link(palette, "about-open-release")
@@ -5124,8 +6018,7 @@ impl SettingsView {
                             .child("GitHub 仓库")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if !crate::platform::open_target(REPOSITORY_URL) {
-                                    this.banner =
-                                        Some(Banner::err("无法打开 GitHub 仓库。"));
+                                    this.banner = Some(Banner::err("无法打开 GitHub 仓库。"));
                                     cx.notify();
                                 }
                             })),
@@ -5398,8 +6291,12 @@ fn apply_slider_value(settings: &mut Settings, key: &str, value: i64) {
         }
         "toolbar.animation_duration" => settings.toolbar_animation_duration = value.clamp(50, 300),
         "toolbar.auto_hide_delay" => settings.toolbar_auto_hide_delay = value.clamp(1, 10),
-        "popup.corner_radius" => settings.popup_corner_radius = value.clamp(0, POPUP_CORNER_RADIUS_MAX),
-        "popup.opacity" => settings.popup_opacity = value.clamp(POPUP_OPACITY_MIN, POPUP_OPACITY_MAX),
+        "popup.corner_radius" => {
+            settings.popup_corner_radius = value.clamp(0, POPUP_CORNER_RADIUS_MAX)
+        }
+        "popup.opacity" => {
+            settings.popup_opacity = value.clamp(POPUP_OPACITY_MIN, POPUP_OPACITY_MAX)
+        }
         "popup.font_size" => settings.popup_font_size = value.clamp(12, 18),
         _ => {}
     }
@@ -5906,6 +6803,7 @@ impl Render for SettingsView {
             | Tab::Searchers) => self.custom_tab(tab, cx),
             Tab::Services => self.services_tab(cx),
             Tab::General => self.general_tab(cx),
+            Tab::Extensions => self.extensions_tab(cx),
             Tab::Toolbar => self.appearance_tab(cx),
             Tab::About => self.about_tab(cx),
         };
@@ -5951,8 +6849,14 @@ impl Render for SettingsView {
                     .items_center()
                     .gap_2()
                     .child(
-                        button_with_icon(palette, "save-settings", AppIcon::Save, "保存并应用", true)
-                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                        button_with_icon(
+                            palette,
+                            "save-settings",
+                            AppIcon::Save,
+                            "保存并应用",
+                            true,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                     )
                     .child(
                         button_with_icon(
@@ -5994,7 +6898,8 @@ impl Render for SettingsView {
             scroll
         };
 
-        div()
+        let show_native_title = show_native_settings_title();
+        let body = div()
             .w_full()
             .h_full()
             .bg(rgb(palette.surface))
@@ -6029,7 +6934,23 @@ impl Render for SettingsView {
                     .when(self.tab != Tab::About || self.banner.is_some(), |content| {
                         content.child(footer)
                     }),
-            )
+            );
+
+        if show_native_title {
+            body
+        } else {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    gpui_kit::component::TitleBar::new()
+                        .border_b_0()
+                        .bg(rgb(palette.surface))
+                        .text_color(rgb(palette.text)),
+                )
+                .child(div().w_full().flex_1().min_h(px(0.0)).child(body))
+        }
     }
 }
 
@@ -6048,7 +6969,13 @@ fn open_uninstaller() -> Result<(), String> {
         })
 }
 
+// Diagnostic switch for comparing the native caption against the default, title-free UI.
+fn show_native_settings_title() -> bool {
+    std::env::var_os("RUSTYTEXT_NATIVE_SETTINGS_TITLE").is_some_and(|value| value == "1")
+}
+
 fn window_options(cx: &App) -> WindowOptions {
+    let show_native_title = show_native_settings_title();
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
@@ -6056,53 +6983,71 @@ fn window_options(cx: &App) -> WindowOptions {
             cx,
         ))),
         titlebar: Some(TitlebarOptions {
-            title: Some("".into()),
-            appears_transparent: false,
+            // The shell can read the window title in either presentation mode.
+            title: Some("RustyText".into()),
+            appears_transparent: !show_native_title,
             traffic_light_position: None,
         }),
+        app_owns_titlebar_drag: !show_native_title,
         ..Default::default()
     }
 }
 
-fn hide_caption_icon(hwnd: windows_sys::Win32::Foundation::HWND) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIcon, SendMessageW, ICON_SMALL, WM_SETICON};
+fn make_settings_shell_visible(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, LoadIconW, SendMessageW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
+        ICON_BIG, ICON_SMALL, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_SETICON,
+        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    };
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let updated = (style | WS_EX_APPWINDOW as isize) & !(WS_EX_TOOLWINDOW as isize);
+        if updated != style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated);
+        }
 
-    // A null icon falls back to GPUI's window class icon. Give the caption its
-    // own transparent small icon while keeping the application icon for the shell.
-    static CAPTION_ICON: OnceLock<isize> = OnceLock::new();
-    let icon = *CAPTION_ICON.get_or_init(|| unsafe {
-        let and_mask = [0xff; 32];
-        let xor_mask = [0; 32];
-        CreateIcon(
+        // Set the actual window icon, not only the process identity. Taskbar
+        // grouping alone cannot make Magic Vision display a useful icon, and
+        // GPUI's class icon may be absent/incorrect on alternate shells.
+        let instance =
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+        let icon = LoadIconW(instance, crate::APP_ICON_RESOURCE as usize as *const u16);
+        if !icon.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon as isize);
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
+        }
+        SetWindowPos(
+            hwnd,
             std::ptr::null_mut(),
-            16,
-            16,
-            1,
-            1,
-            and_mask.as_ptr(),
-            xor_mask.as_ptr(),
-        ) as isize
-    });
-    if icon != 0 {
-        unsafe { SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon) };
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
     }
+}
+
+fn settings_application() -> Application {
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets)
 }
 
 /// Opens the native settings window and blocks until it closes (on-demand GPUI).
 pub fn run_settings(init: SettingsInit) -> i32 {
     let auto_close_ms = init.auto_close_ms;
-    let (sender, mut theme_changes) = tokio::sync::watch::channel(init.config.settings.appearance_mode);
+    let (sender, mut theme_changes) =
+        tokio::sync::watch::channel(init.config.settings.appearance_mode);
     crate::with_state(|state| state.settings_theme = Some(sender));
     let result = Arc::new(AtomicI32::new(0));
     let result_for_app = Arc::clone(&result);
-    gpui_kit::application().run(move |cx| {
+    settings_application().run(move |cx| {
         gpui_kit::init(cx);
         let options = window_options(cx);
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
             if let Ok(RawWindowHandle::Win32(handle)) =
                 window.window_handle().map(|handle| handle.as_raw())
             {
-                hide_caption_icon(handle.hwnd.get() as _);
+                make_settings_shell_visible(handle.hwnd.get() as _);
                 crate::with_state(|state| state.settings_hwnd = handle.hwnd.get());
             }
             cx.new(|cx| SettingsView::new(init, window, cx))
@@ -6205,6 +7150,7 @@ mod prompt_editor_tests {
                         let mut view = SettingsView::new(
                             SettingsInit {
                                 config,
+                                open_extensions: false,
                                 config_path: "(in-memory test)".into(),
                                 version: "test",
                                 auto_close_ms: None,
@@ -6346,13 +7292,13 @@ mod appearance_tests {
     #[ignore = "opens the native settings window; run explicitly on an interactive desktop"]
     fn settings_theme_preview_updates_kit_widgets_and_can_be_reverted() {
         use super::{window_options, Palette, SettingsInit, SettingsView, Tab, ToggleTarget};
-        use rustytext_core::constants::SETTINGS_CORNER_RADIUS_DEFAULT;
         use gpui_kit::{
             component::{Theme, ThemeMode},
             px, AppContext,
         };
-        use std::{cell::RefCell, rc::Rc};
+        use rustytext_core::constants::SETTINGS_CORNER_RADIUS_DEFAULT;
         use rustytext_core::model::{AppearanceMode, ConfigFile};
+        use std::{cell::RefCell, rc::Rc};
 
         let result = Rc::new(RefCell::new(None));
         let output = result.clone();
@@ -6366,6 +7312,7 @@ mod appearance_tests {
                     let mut view = SettingsView::new(
                         SettingsInit {
                             config,
+                            open_extensions: false,
                             config_path: "(in-memory test)".into(),
                             version: "test",
                             auto_close_ms: None,
@@ -6427,8 +7374,7 @@ mod appearance_tests {
                                     && !Theme::global(cx).is_dark()
                                     && kit_colors(Theme::global(cx)) == light_colors
                                     && view.palette.bg == Palette::for_mode(false).bg;
-                                let default_radius =
-                                    px(SETTINGS_CORNER_RADIUS_DEFAULT as f32);
+                                let default_radius = px(SETTINGS_CORNER_RADIUS_DEFAULT as f32);
                                 let restored_corners = view.palette.surface_radius
                                     == Some(default_radius)
                                     && Theme::global(cx).radius_tokens().md == default_radius / 2.

@@ -487,11 +487,7 @@ impl Parser {
             Token::Char(']') if stop.bracket => true,
             Token::Char('&') if stop.cell => true,
             Token::CommandChar('\\') if stop.cell => true,
-            Token::Command(name)
-                if stop.cell && (name == "end" || name == "cr") =>
-            {
-                true
-            }
+            Token::Command(name) if stop.cell && (name == "end" || name == "cr") => true,
             Token::Command(name) if stop.right && name == "right" => true,
             _ if stop.nary && has_content && is_operand_boundary(tok) => true,
             _ => false,
@@ -543,56 +539,54 @@ impl Parser {
         let tok = self.peek()?.clone();
         match tok {
             Token::Space => None,
-            Token::Char(c) => {
-                match c {
-                    '{' => {
+            Token::Char(c) => match c {
+                '{' => {
+                    self.pos += 1;
+                    let inner = self.parse_sequence(Stop {
+                        group: true,
+                        ..Default::default()
+                    });
+                    self.skip_spaces();
+                    if matches!(self.peek(), Some(Token::Char('}'))) {
                         self.pos += 1;
-                        let inner = self.parse_sequence(Stop {
-                            group: true,
-                            ..Default::default()
-                        });
-                        self.skip_spaces();
-                        if matches!(self.peek(), Some(Token::Char('}'))) {
-                            self.pos += 1;
-                        }
-                        Some(Node::Seq(inner))
                     }
-                    '}' | ']' | '&' if stop.group || stop.bracket || stop.cell => None,
-                    '^' | '_' | '\'' => Some(Node::Seq(Vec::new())),
-                    '$' => {
-                        self.pos += 1;
-                        Some(Node::Seq(Vec::new()))
-                    }
-                    '~' => {
-                        self.pos += 1;
-                        Some(math_text(" "))
-                    }
-                    '-' => {
-                        self.pos += 1;
-                        Some(math_text("−"))
-                    }
-                    '*' => {
-                        self.pos += 1;
-                        Some(math_text("∗"))
-                    }
-                    c if c.is_alphanumeric() => {
-                        let mut text = String::new();
-                        while let Some(Token::Char(ch)) = self.peek() {
-                            if ch.is_alphanumeric() {
-                                text.push(*ch);
-                                self.pos += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        Some(math_text(text))
-                    }
-                    other => {
-                        self.pos += 1;
-                        Some(math_text(other.to_string()))
-                    }
+                    Some(Node::Seq(inner))
                 }
-            }
+                '}' | ']' | '&' if stop.group || stop.bracket || stop.cell => None,
+                '^' | '_' | '\'' => Some(Node::Seq(Vec::new())),
+                '$' => {
+                    self.pos += 1;
+                    Some(Node::Seq(Vec::new()))
+                }
+                '~' => {
+                    self.pos += 1;
+                    Some(math_text(" "))
+                }
+                '-' => {
+                    self.pos += 1;
+                    Some(math_text("−"))
+                }
+                '*' => {
+                    self.pos += 1;
+                    Some(math_text("∗"))
+                }
+                c if c.is_alphanumeric() => {
+                    let mut text = String::new();
+                    while let Some(Token::Char(ch)) = self.peek() {
+                        if ch.is_alphanumeric() {
+                            text.push(*ch);
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    Some(math_text(text))
+                }
+                other => {
+                    self.pos += 1;
+                    Some(math_text(other.to_string()))
+                }
+            },
             Token::CommandChar(c) => {
                 self.pos += 1;
                 Some(self.command_char_node(c))
@@ -920,19 +914,20 @@ impl Parser {
                 let _ = self.parse_raw_group();
                 Node::Seq(Vec::new())
             }
-            "quad" | "qquad" | "enspace" | "thinspace" => {
-                Node::Text {
-                    text: if name == "qquad" {
-                        "  ".into()
-                    } else {
-                        " ".into()
-                    },
-                    style: TextStyle::default(),
-                }
-            }
-            "label" | "tag" | "nonumber" | "notag" | "phantom" | "vphantom"
-            | "hphantom" | "color" => {
-                if matches!(name, "label" | "tag" | "phantom" | "vphantom" | "hphantom" | "color") {
+            "quad" | "qquad" | "enspace" | "thinspace" => Node::Text {
+                text: if name == "qquad" {
+                    "  ".into()
+                } else {
+                    " ".into()
+                },
+                style: TextStyle::default(),
+            },
+            "label" | "tag" | "nonumber" | "notag" | "phantom" | "vphantom" | "hphantom"
+            | "color" => {
+                if matches!(
+                    name,
+                    "label" | "tag" | "phantom" | "vphantom" | "hphantom" | "color"
+                ) {
                     let _ = self.parse_raw_group();
                 }
                 Node::Seq(Vec::new())
@@ -995,10 +990,7 @@ impl Parser {
                 _ => break,
             }
         }
-        let body = self.parse_sequence(Stop {
-            nary: true,
-            ..stop
-        });
+        let body = self.parse_sequence(Stop { nary: true, ..stop });
         Node::Nary {
             chr,
             under_over,
@@ -1047,10 +1039,7 @@ impl Parser {
             }
         }
         self.skip_spaces();
-        let arg_stop = Stop {
-            nary: true,
-            ..stop
-        };
+        let arg_stop = Stop { nary: true, ..stop };
         let empty_arg = match self.peek() {
             None => true,
             Some(tok) => is_operand_boundary(tok) || self.at_stop(arg_stop, false),
@@ -1182,11 +1171,7 @@ fn nodes_is_empty(nodes: &[Node]) -> bool {
     })
 }
 
-fn attach_script(
-    base: Node,
-    sub: Option<Vec<Node>>,
-    sup: Option<Vec<Node>>,
-) -> Node {
+fn attach_script(base: Node, sub: Option<Vec<Node>>, sup: Option<Vec<Node>>) -> Node {
     match base {
         Node::Script {
             base,
@@ -1229,9 +1214,7 @@ fn apply_style(nodes: &mut [Node], f: &impl Fn(&mut TextStyle)) {
                     apply_style(sup, f);
                 }
             }
-            Node::Nary {
-                sub, sup, body, ..
-            } => {
+            Node::Nary { sub, sup, body, .. } => {
                 if let Some(sub) = sub {
                     apply_style(sub, f);
                 }
@@ -1266,12 +1249,7 @@ fn apply_style(nodes: &mut [Node], f: &impl Fn(&mut TextStyle)) {
 /// `\[...\]`) when the whole input is wrapped in them.
 fn strip_math_delimiters(input: &str) -> &str {
     let trimmed = input.trim();
-    for (open, close) in [
-        ("$$", "$$"),
-        (r"\[", r"\]"),
-        (r"\(", r"\)"),
-        ("$", "$"),
-    ] {
+    for (open, close) in [("$$", "$$"), (r"\[", r"\]"), (r"\(", r"\)"), ("$", "$")] {
         if trimmed.len() >= open.len() + close.len()
             && trimmed.starts_with(open)
             && trimmed.ends_with(close)
@@ -1306,7 +1284,11 @@ fn write_nodes(nodes: &[Node], out: &mut String) {
         if let Node::Text { text, style } = &nodes[index] {
             let mut merged = text.clone();
             let mut next = index + 1;
-            while let Some(Node::Text { text: extra, style: other }) = nodes.get(next) {
+            while let Some(Node::Text {
+                text: extra,
+                style: other,
+            }) = nodes.get(next)
+            {
                 if other != style {
                     break;
                 }
@@ -1327,10 +1309,7 @@ fn write_run(text: &str, style: &TextStyle, out: &mut String) {
         return;
     }
     out.push_str("<m:r>");
-    let needs_props = style.normal
-        || style.bold
-        || style.upright
-        || style.script.is_some();
+    let needs_props = style.normal || style.bold || style.upright || style.script.is_some();
     if needs_props {
         out.push_str("<m:rPr>");
         if style.normal {
@@ -1352,9 +1331,7 @@ fn write_run(text: &str, style: &TextStyle, out: &mut String) {
         out.push_str("</m:rPr>");
     }
     let escaped = escape_text(text);
-    let needs_preserve = text.contains(' ')
-        || text.contains('\n')
-        || text.contains('\t');
+    let needs_preserve = text.contains(' ') || text.contains('\n') || text.contains('\t');
     if needs_preserve {
         let _ = write!(out, "<m:t xml:space=\"preserve\">{escaped}</m:t>");
     } else {
@@ -1514,12 +1491,7 @@ fn write_delimited(beg: &str, end: &str, body: &[Node], out: &mut String) {
 }
 
 fn write_matrix(rows: &[Vec<Vec<Node>>], out: &mut String) {
-    let columns = rows
-        .iter()
-        .map(|row| row.len())
-        .max()
-        .unwrap_or(1)
-        .max(1);
+    let columns = rows.iter().map(|row| row.len()).max().unwrap_or(1).max(1);
     out.push_str("<m:m><m:mPr><m:mcs><m:mc><m:mcPr>");
     let _ = write!(
         out,
@@ -1596,7 +1568,9 @@ mod tests {
     #[test]
     fn simple_variables_and_operators_emit_runs() {
         let xml = omml("x + 1 = 2");
-        assert!(xml.starts_with("<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">"));
+        assert!(xml.starts_with(
+            "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">"
+        ));
         assert!(xml.ends_with("</m:oMath>"));
         assert!(xml.contains("<m:r><m:t>x+1=2</m:t></m:r>"), "{xml}");
         assert_xml_tags_balanced(&xml);
@@ -1604,13 +1578,7 @@ mod tests {
 
     #[test]
     fn strips_math_delimiters() {
-        for input in [
-            "$x$",
-            "$$x$$",
-            r"\(x\)",
-            r"\[x\]",
-            "  $x$  ",
-        ] {
+        for input in ["$x$", "$$x$$", r"\(x\)", r"\[x\]", "  $x$  "] {
             assert_eq!(omml(input), omml("x"), "input={input}");
         }
         // A dollar inside an outer single-dollar pair is not stripped.
@@ -1624,11 +1592,17 @@ mod tests {
         assert_xml_tags_balanced(&frac);
 
         let sqrt = omml(r"\sqrt{x+1}");
-        assert!(sqrt.contains("<m:rad><m:radPr><m:degHide m:val=\"1\"/></m:radPr><m:deg/><m:e>"), "{sqrt}");
+        assert!(
+            sqrt.contains("<m:rad><m:radPr><m:degHide m:val=\"1\"/></m:radPr><m:deg/><m:e>"),
+            "{sqrt}"
+        );
         assert_xml_tags_balanced(&sqrt);
 
         let nth = omml(r"\sqrt[3]{x}");
-        assert!(nth.contains("<m:rad><m:radPr/><m:deg><m:r><m:t>3</m:t></m:r></m:deg>"), "{nth}");
+        assert!(
+            nth.contains("<m:rad><m:radPr/><m:deg><m:r><m:t>3</m:t></m:r></m:deg>"),
+            "{nth}"
+        );
 
         let binom = omml(r"\binom{n}{k}");
         assert!(binom.contains("<m:d><m:dPr><m:begChr m:val=\"(\"/><m:endChr m:val=\")\"/></m:dPr><m:e><m:f><m:fPr><m:type m:val=\"noBar\"/></m:fPr><m:num>"), "{binom}");
@@ -1644,7 +1618,10 @@ mod tests {
         let both = omml("x_i^2");
         assert!(both.contains("<m:sSubSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sub><m:r><m:t>i</m:t></m:r></m:sub><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSubSup>"), "{both}");
         let prime = omml("f'(x)");
-        assert!(prime.contains("<m:sup><m:r><m:t>′</m:t></m:r></m:sup>"), "{prime}");
+        assert!(
+            prime.contains("<m:sup><m:r><m:t>′</m:t></m:r></m:sup>"),
+            "{prime}"
+        );
         assert_xml_tags_balanced(&both);
     }
 
@@ -1664,7 +1641,10 @@ mod tests {
 
         let integral = omml(r"\int_0^1 x^2 dx");
         assert!(integral.contains("<m:chr m:val=\"∫\"/>"), "{integral}");
-        assert!(integral.contains("<m:limLoc m:val=\"subSup\"/>"), "{integral}");
+        assert!(
+            integral.contains("<m:limLoc m:val=\"subSup\"/>"),
+            "{integral}"
+        );
         assert_xml_tags_balanced(&integral);
 
         let bare = omml(r"\sum x");
@@ -1675,15 +1655,26 @@ mod tests {
     #[test]
     fn delimiters_accents_bars_and_functions() {
         let delimited = omml(r"\left( \frac{a}{b} \right)");
-        assert!(delimited.contains("<m:d><m:dPr><m:begChr m:val=\"(\"/><m:endChr m:val=\")\"/></m:dPr><m:e><m:f>"), "{delimited}");
+        assert!(
+            delimited.contains(
+                "<m:d><m:dPr><m:begChr m:val=\"(\"/><m:endChr m:val=\")\"/></m:dPr><m:e><m:f>"
+            ),
+            "{delimited}"
+        );
         let brace = omml(r"\left\{ x \right.");
         assert!(brace.contains("<m:begChr m:val=\"{\"/>"), "{brace}");
         assert!(brace.contains("<m:endChr m:val=\"\"/>"), "{brace}");
 
         let accent = omml(r"\hat{x}");
-        assert!(accent.contains("<m:acc><m:accPr><m:chr m:val=\"\u{0302}\"/></m:accPr><m:e>"), "{accent}");
+        assert!(
+            accent.contains("<m:acc><m:accPr><m:chr m:val=\"\u{0302}\"/></m:accPr><m:e>"),
+            "{accent}"
+        );
         let bar = omml(r"\overline{AB}");
-        assert!(bar.contains("<m:bar><m:barPr><m:pos m:val=\"top\"/></m:barPr>"), "{bar}");
+        assert!(
+            bar.contains("<m:bar><m:barPr><m:pos m:val=\"top\"/></m:barPr>"),
+            "{bar}"
+        );
         let underline = omml(r"\underline{AB}");
         assert!(underline.contains("<m:pos m:val=\"bot\"/>"), "{underline}");
 
@@ -1718,16 +1709,30 @@ mod tests {
     #[test]
     fn fonts_text_and_symbols() {
         let bb = omml(r"\mathbb{R}");
-        assert!(bb.contains("<m:rPr><m:scr m:val=\"double-struck\"/><m:sty m:val=\"p\"/></m:rPr>"), "{bb}");
+        assert!(
+            bb.contains("<m:rPr><m:scr m:val=\"double-struck\"/><m:sty m:val=\"p\"/></m:rPr>"),
+            "{bb}"
+        );
         let cal = omml(r"\mathcal{F}");
         assert!(cal.contains("<m:scr m:val=\"script\"/>"), "{cal}");
         let bold = omml(r"\mathbf{v}");
-        assert!(bold.contains("<m:rPr><m:sty m:val=\"b\"/></m:rPr>"), "{bold}");
+        assert!(
+            bold.contains("<m:rPr><m:sty m:val=\"b\"/></m:rPr>"),
+            "{bold}"
+        );
         let upright = omml(r"\mathrm{d}x");
-        assert!(upright.contains("<m:rPr><m:sty m:val=\"p\"/></m:rPr><m:t>d</m:t>"), "{upright}");
+        assert!(
+            upright.contains("<m:rPr><m:sty m:val=\"p\"/></m:rPr><m:t>d</m:t>"),
+            "{upright}"
+        );
 
         let text = omml(r"\text{hello world}");
-        assert!(text.contains("<m:r><m:rPr><m:nor/></m:rPr><m:t xml:space=\"preserve\">hello world</m:t></m:r>"), "{text}");
+        assert!(
+            text.contains(
+                "<m:r><m:rPr><m:nor/></m:rPr><m:t xml:space=\"preserve\">hello world</m:t></m:r>"
+            ),
+            "{text}"
+        );
 
         let symbols = omml(r"\alpha \times \beta \leq \infty \rightarrow");
         for needle in ["α", "×", "β", "≤", "∞", "→"] {

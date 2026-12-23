@@ -31,6 +31,7 @@ pub enum Tab {
     Searchers,
     Services,
     General,
+    Extensions,
     Toolbar,
     About,
 }
@@ -47,6 +48,7 @@ impl Tab {
             Tab::Searchers => "网页搜索",
             Tab::Services => "服务凭证",
             Tab::General => "常规设置",
+            Tab::Extensions => "扩展设置",
             Tab::Toolbar => "外观设置",
             Tab::About => "关于",
         }
@@ -63,6 +65,7 @@ impl Tab {
             Tab::Searchers => "searchers",
             Tab::Services => "services",
             Tab::General => "general",
+            Tab::Extensions => "extensions",
             Tab::Toolbar => "toolbar",
             Tab::About => "about",
         }
@@ -121,6 +124,38 @@ pub fn field_specs(config: &ConfigFile) -> Vec<FieldSpec> {
         config.settings.blacklist.join("; "),
         false,
         "应用路径通配符，用 ; 分隔，如 C:\\App\\*.exe",
+        None,
+    );
+    push(
+        &mut out,
+        "general.show_in_system_tray",
+        config.settings.show_in_system_tray.to_string(),
+        false,
+        "true / false",
+        Some("settings.showInSystemTray".into()),
+    );
+    push(
+        &mut out,
+        "general.editor_project_path",
+        config.settings.editor_project_path.clone(),
+        false,
+        "无法自动定位时使用的项目目录",
+        Some("settings.editorProjectPath".into()),
+    );
+    push(
+        &mut out,
+        "general.editor_code_path",
+        config.settings.editor_code_path.clone(),
+        false,
+        "输入编辑器程序的完整路径",
+        Some("settings.editorCodePath".into()),
+    );
+    push(
+        &mut out,
+        "extensions.editor_jump_toolbar_auto_add",
+        config.settings.editor_jump_toolbar_auto_add.to_string(),
+        false,
+        "true / false",
         None,
     );
     push(
@@ -536,6 +571,14 @@ pub fn apply_field(config: &mut ConfigFile, key: &str, value: &str) -> Result<()
             config.settings.history_size = parse_i64(value, "历史上限")?;
             Ok(())
         }
+        "general.show_in_system_tray" => {
+            config.settings.show_in_system_tray = match value.trim() {
+                "true" => true,
+                "false" => false,
+                _ => return Err("系统托盘显示设置必须是 true 或 false".into()),
+            };
+            Ok(())
+        }
         "general.blacklist" => {
             config.settings.blacklist = value
                 .split([';', '\n', '\r'])
@@ -543,6 +586,22 @@ pub fn apply_field(config: &mut ConfigFile, key: &str, value: &str) -> Result<()
                 .filter(|item| !item.is_empty())
                 .map(str::to_string)
                 .collect();
+            Ok(())
+        }
+        "general.editor_project_path" => {
+            config.settings.editor_project_path = value.trim().to_string();
+            Ok(())
+        }
+        "general.editor_code_path" => {
+            config.settings.editor_code_path = value.trim().to_string();
+            Ok(())
+        }
+        "extensions.editor_jump_toolbar_auto_add" => {
+            config.settings.editor_jump_toolbar_auto_add = match value.trim() {
+                "true" => true,
+                "false" => false,
+                _ => return Err("工具栏自动追加设置必须是 true 或 false".into()),
+            };
             Ok(())
         }
         "toolbar.action_count" => {
@@ -591,6 +650,14 @@ pub fn apply_field(config: &mut ConfigFile, key: &str, value: &str) -> Result<()
         }
         "secret:lmstudio_host" => {
             config.lmstudio_host = value.to_string();
+            Ok(())
+        }
+        "editor_jump_toolbar_auto_add" => {
+            config.settings.editor_jump_toolbar_auto_add = match value.trim() {
+                "true" => true,
+                "false" => false,
+                _ => return Err("工具栏自动追加设置必须是 true 或 false".into()),
+            };
             Ok(())
         }
         _ => {
@@ -742,7 +809,11 @@ pub fn field_label(key: &str) -> &'static str {
         "new_shortcut" => "新快捷键组名",
         "general.long_press_duration" => "长按时长（毫秒）",
         "general.history_size" => "历史记录上限",
+        "general.show_in_system_tray" => "在系统托盘显示",
         "general.blacklist" => "黑名单（应用路径通配符，用 ; 分隔）",
+        "general.editor_project_path" => "跳到编辑器：项目目录",
+        "general.editor_code_path" => "跳到编辑器：目标程序",
+        "extensions.editor_jump_toolbar_auto_add" => "拖拽工具栏自动追加跳转按钮",
         "toolbar.action_count" => "工具栏最多显示动作数",
         "toolbar.offset_x" => "X 偏移",
         "toolbar.offset_y" => "Y 偏移",
@@ -790,6 +861,8 @@ pub fn issue_path_for_key(config: &ConfigFile, key: &str) -> Option<String> {
     match key {
         "general.long_press_duration" => Some("settings.longPressDuration".into()),
         "general.history_size" => Some("settings.historySize".into()),
+        "general.editor_project_path" => Some("settings.editorProjectPath".into()),
+        "general.editor_code_path" => Some("settings.editorCodePath".into()),
         "toolbar.action_count" => Some("settings.toolbarActionCount".into()),
         "toolbar.offset_x" => Some("settings.toolbarPositionOffsetX".into()),
         "toolbar.offset_y" => Some("settings.toolbarPositionOffsetY".into()),
@@ -1179,11 +1252,13 @@ pub fn add_provider(config: &mut ConfigFile) {
     {
         n += 1;
     }
-    config.providers.push(rustytext_core::model::CustomProvider {
-        name: format!("provider{n}"),
-        base_url: "http://127.0.0.1:11434/v1".into(),
-        api_key: String::new(),
-    });
+    config
+        .providers
+        .push(rustytext_core::model::CustomProvider {
+            name: format!("provider{n}"),
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            api_key: String::new(),
+        });
 }
 
 pub fn remove_provider(config: &mut ConfigFile, index: usize) {
@@ -1208,7 +1283,7 @@ pub fn move_provider(config: &mut ConfigFile, index: usize, delta: isize) {
 }
 
 /// Action suggestions shown as a hint in the rules editor.
-pub const ACTION_HINTS: &str = "动作：copy、open_urls、open_paths、命名/文本转换（camel_case、snake_case、deburr 等）、latex_to_omml（LaTeX 转 OMML）、searcher-<id>、prompt-<id>、script-<id>；cut/paste/replace 暂不支持，popup 使用结果弹窗，latex_to_omml 未配置时默认打开结果弹窗";
+pub const ACTION_HINTS: &str = "动作：copy、open_urls、open_paths、go_to_location（跳到编辑器，仅工具栏点击，选中 文件:行[:列]）、命名/文本转换（camel_case、snake_case、deburr 等）、latex_to_omml（LaTeX 转 OMML）、searcher-<id>、prompt-<id>、script-<id>；cut/paste/replace 暂不支持，popup 使用结果弹窗，latex_to_omml 未配置时默认打开结果弹窗";
 /// Case suggestions shown as a hint in the rules editor.
 pub const CASE_HINTS: &str = "case：内置类型（url/email/numbers/latex/camel_case 等）、自然语言（en/zh/ja 等，Lingua）、编程语言（py/rs/js 等，启发式）、regexp-<id>、predicate-<id>（JS 条件）、model-<id>（推断暂不支持）或留空匹配全部";
 
@@ -1257,6 +1332,7 @@ fn builtin_cn(value: &str) -> &'static str {
         "paste" => "粘贴",
         "open_urls" => "打开链接",
         "open_paths" => "打开路径",
+        "extension-editor-jump" | "go_to_location" => "跳到编辑器",
         "words" => "拆分单词",
         "reverse" => "反转文本",
         "trim" => "去除首尾空白",
@@ -1356,6 +1432,9 @@ pub fn choice_caption(choice: &Choice) -> String {
         return choice.label.clone();
     }
     let value = choice.value.as_str();
+    if value == "editor_jump_location" {
+        return choice.label.clone();
+    }
     let (main, cn) = if let Some(id) = value
         .strip_prefix(rustytext_core::constants::REGEXP_MARK)
         .or_else(|| value.strip_prefix(rustytext_core::constants::PREDICATE_MARK))
@@ -1390,6 +1469,14 @@ pub fn case_choices(config: &ConfigFile) -> Vec<Choice> {
     for (value, label) in NATURAL_CASES {
         out.push(choice(value, label, "自然语言"));
     }
+    if crate::editor_jump::installed().is_some_and(|info| info.enabled) {
+        out.push(choice("editor_jump_location", "文件位置", "扩展"));
+    }
+    out.extend(
+        crate::third_party_extensions::choices(false)
+            .into_iter()
+            .map(|(key, label)| choice(key, label, "扩展")),
+    );
     for value in PROGRAMMING_CASES {
         out.push(choice(*value, *value, "编程语言"));
     }
@@ -1402,7 +1489,11 @@ pub fn case_choices(config: &ConfigFile) -> Vec<Choice> {
     }
     for predicate in &config.predicates {
         out.push(choice(
-            format!("{}{}", rustytext_core::constants::PREDICATE_MARK, predicate.id),
+            format!(
+                "{}{}",
+                rustytext_core::constants::PREDICATE_MARK,
+                predicate.id
+            ),
             predicate.id.clone(),
             "自定义识别",
         ));
@@ -1423,6 +1514,14 @@ pub fn action_choices(config: &ConfigFile) -> Vec<Choice> {
         .iter()
         .map(|action| choice(*action, *action, "内置动作"))
         .collect();
+    if crate::editor_jump::installed().is_some_and(|info| info.enabled) {
+        out.push(choice(crate::editor_jump::ACTION, "跳到编辑器", "扩展"));
+    }
+    out.extend(
+        crate::third_party_extensions::choices(true)
+            .into_iter()
+            .map(|(key, label)| choice(key, label, "扩展")),
+    );
     for prompt in &config.prompts {
         out.push(choice(
             format!("{}{}", rustytext_core::constants::PROMPT_MARK, prompt.id),
@@ -1439,7 +1538,11 @@ pub fn action_choices(config: &ConfigFile) -> Vec<Choice> {
     }
     for searcher in &config.searchers {
         out.push(choice(
-            format!("{}{}", rustytext_core::constants::SEARCHER_MARK, searcher.id),
+            format!(
+                "{}{}",
+                rustytext_core::constants::SEARCHER_MARK,
+                searcher.id
+            ),
             searcher.id.clone(),
             "网页搜索",
         ));
@@ -1456,13 +1559,26 @@ pub fn case_display(config: &ConfigFile, case: &str) -> String {
         .into_iter()
         .find(|choice| choice.value == case)
         .map(|choice| choice.label)
-        .unwrap_or_else(|| case.to_string())
+        .unwrap_or_else(|| {
+            if rustytext_core::extensions::is_case(case) {
+                format!("扩展不可用（{case}）")
+            } else {
+                case.to_string()
+            }
+        })
 }
 
 /// Display label for a bound action value. Custom actions (`prompt-`,
 /// `script-`, `searcher-`) show the definition id, matching how the
 /// recognition column shows a custom recognition id.
 pub fn action_display(action: &str) -> String {
+    if rustytext_core::extensions::is_action(action) {
+        return crate::third_party_extensions::action_name(action)
+            .unwrap_or_else(|| format!("扩展不可用（{action}）"));
+    }
+    if action == crate::editor_jump::ACTION {
+        return "跳到编辑器".into();
+    }
     if action.is_empty() {
         return "未设置动作".into();
     }
@@ -1486,7 +1602,10 @@ pub const MOUSE_SHORTCUTS: [(&str, &str); 4] = [
     (rustytext_core::constants::DRAG_SHORTCUT, "鼠标拖拽"),
     (rustytext_core::constants::DBCLICK_SHORTCUT, "鼠标双击"),
     (rustytext_core::constants::TRIPLE_CLICK_SHORTCUT, "鼠标三击"),
-    (rustytext_core::constants::SHIFT_CLICK_SHORTCUT, "Shift + 点击"),
+    (
+        rustytext_core::constants::SHIFT_CLICK_SHORTCUT,
+        "Shift + 点击",
+    ),
 ];
 
 /// Rewrites a hand-typed key segment into the `KeyboardEvent.code` form the
@@ -1795,6 +1914,10 @@ mod tests {
         for expected in [
             "general.long_press_duration",
             "general.blacklist",
+            "general.show_in_system_tray",
+            "general.editor_project_path",
+            "general.editor_code_path",
+            "extensions.editor_jump_toolbar_auto_add",
             "toolbar.action_count",
             "rule:0:0:case",
             "rule:0:1:action",
@@ -1819,6 +1942,16 @@ mod tests {
         let mut cfg = sample();
         apply_field(&mut cfg, "general.long_press_duration", "1200").unwrap();
         assert_eq!(cfg.settings.long_press_duration, 1200);
+        assert!(apply_field(&mut cfg, "general.show_in_system_tray", "false").is_ok());
+        assert!(!cfg.settings.show_in_system_tray);
+        assert!(apply_field(&mut cfg, "general.show_in_system_tray", "perhaps").is_err());
+        assert!(
+            !cfg.settings.show_in_system_tray,
+            "bad input keeps old value"
+        );
+        apply_field(&mut cfg, "general.show_in_system_tray", "true").unwrap();
+        assert!(cfg.settings.show_in_system_tray);
+
         let err = apply_field(&mut cfg, "general.long_press_duration", "abc").unwrap_err();
         assert!(err.contains("整数"));
         assert_eq!(
@@ -1836,6 +1969,19 @@ mod tests {
             cfg.settings.blacklist,
             vec!["C:\\App\\*.exe", "https://x.test"]
         );
+        apply_field(
+            &mut cfg,
+            "general.editor_project_path",
+            "  D:\\Code\\demo  ",
+        )
+        .unwrap();
+        assert_eq!(cfg.settings.editor_project_path, "D:\\Code\\demo");
+        apply_field(&mut cfg, "extensions.editor_jump_toolbar_auto_add", "false").unwrap();
+        assert!(!cfg.settings.editor_jump_toolbar_auto_add);
+        assert!(apply_field(&mut cfg, "extensions.editor_jump_toolbar_auto_add", "bad").is_err());
+        apply_field(&mut cfg, "extensions.editor_jump_toolbar_auto_add", "true").unwrap();
+        apply_field(&mut cfg, "general.editor_code_path", "  ").unwrap();
+        assert!(cfg.settings.editor_code_path.is_empty());
 
         apply_field(&mut cfg, "rule:0:0:case", "regexp-rx").unwrap();
         assert_eq!(
@@ -2011,6 +2157,9 @@ mod tests {
         assert!(cases.iter().any(|c| c.group == "内置类型"));
         assert!(cases.iter().any(|c| c.group == "自然语言"));
         assert!(cases.iter().any(|c| c.group == "编程语言"));
+        assert!(cases
+            .iter()
+            .any(|c| c.group == "扩展" && c.value == "editor_jump_location"));
         let custom: Vec<&str> = cases
             .iter()
             .filter(|c| c.group == "自定义识别")
@@ -2023,6 +2172,9 @@ mod tests {
 
         let actions = action_choices(&cfg);
         assert!(actions.iter().any(|c| c.group == "内置动作"));
+        assert!(actions
+            .iter()
+            .any(|c| c.group == "扩展" && c.value == crate::editor_jump::ACTION));
         assert!(actions
             .iter()
             .any(|c| c.group == "AI 对话" && c.value == "prompt-p1"));

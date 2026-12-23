@@ -1797,7 +1797,16 @@ fn open_result(
 unsafe fn execute_entry(hwnd: HWND, state: &mut ToolbarWindowState, entry: ToolbarEntry) {
     let selection = std::mem::take(&mut state.selection);
     let anchor = state.anchor;
+    let origin = state.source_window.zip(state._source_app.clone());
     hide_state(hwnd, state);
+    if entry.rule.action == crate::editor_jump::ACTION {
+        let config = state.config.load();
+        if crate::editor_jump::start(selection, origin, config, Arc::clone(&state.stats)).is_err() {
+            state.stats.actions_failed.fetch_add(1, Ordering::Relaxed);
+            show_error_for_state(hwnd, state, "无法启动编辑器跳转任务");
+        }
+        return;
+    }
     let services = ActionServices {
         ai: state.ai.as_ref(),
         scripts: state.scripts.as_ref(),
@@ -2297,9 +2306,9 @@ mod tests {
     #[ignore = "requires an interactive Windows desktop"]
     fn clicking_ai_shows_translation_and_question_popups() {
         use crate::ai::{mock, EngineConfig};
+        use rustytext_core::model::{ConfigFile, CustomProvider, Prompt};
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
-        use rustytext_core::model::{ConfigFile, CustomProvider, Prompt};
         use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
 
         struct NoExternalActions;

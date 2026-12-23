@@ -17,7 +17,7 @@
 Unicode true
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.2.0"
+  !define APP_VERSION "0.3.0"
 !endif
 !ifndef SOURCE_EXE
   !define SOURCE_EXE "..\target\release\rustytext.exe"
@@ -90,9 +90,9 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "GPL-3.0-or-later"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "..\LICENSE"
 !insertmacro MUI_PAGE_DIRECTORY
-!define MUI_PAGE_HEADER_TEXT "选择快捷方式"
+!define MUI_PAGE_HEADER_TEXT "选择安装组件"
 !define MUI_PAGE_HEADER_SUBTEXT "选择要创建的快捷方式，然后点击安装。"
-!define MUI_COMPONENTSPAGE_TEXT_TOP "主程序始终安装。桌面和开始菜单快捷方式可分别勾选。"
+!define MUI_COMPONENTSPAGE_TEXT_TOP "主程序始终安装。扩展可在 RustyText 的扩展设置中另行安装。"
 !define MUI_COMPONENTSPAGE_NODESC
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
@@ -212,10 +212,6 @@ Section "RustyText 主程序（必选）" SEC_MAIN
     ${EndIf}
   ${EndIf}
 
-  ; GetSize walks a directory, not a single file. Counting the install dir
-  ; includes both the EXE and uninstaller and matches Windows' KB convention.
-  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
-  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" $0
   Goto install_done
 
   install_failed:
@@ -236,7 +232,24 @@ Section /o "创建桌面快捷方式" SEC_DESKTOP
   CreateShortcut "${DESKTOP_DIR}\${DESKTOP_LINK}" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_ICON}" 0
 SectionEnd
 
-; Silent callers can opt in/out of either section; ordinary wizard users
+; Upgrades leave the old optional files in place; the application can manage
+; them without requiring the user to re-download the extension.
+!macro RemoveEditorJump ERROR_LABEL
+  Delete "$INSTDIR\extensions\editor-jump\rustytext-editor-jump.exe"
+  IfFileExists "$INSTDIR\extensions\editor-jump\rustytext-editor-jump.exe" ${ERROR_LABEL}
+  Delete "$INSTDIR\extensions\editor-jump\editor-jump-v1.regex"
+  IfFileExists "$INSTDIR\extensions\editor-jump\editor-jump-v1.regex" ${ERROR_LABEL}
+  RMDir "$INSTDIR\extensions\editor-jump"
+  RMDir "$INSTDIR\extensions"
+!macroend
+
+Section -Finalize
+  SetOutPath "$INSTDIR"
+  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" $0
+SectionEnd
+
+; Silent callers can opt in/out of the optional sections; wizard users
 ; can override these initial selections on the Components page.
 !macro ShortcutOption OPTION SECTION
   ClearErrors
@@ -259,6 +272,7 @@ FunctionEnd
 Section "Uninstall"
   Call un.CloseInstalledApp
   ; Delete only files and keys owned by this product.
+  !insertmacro RemoveEditorJump uninstall_editor_failed
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\${APP_ICON}"
   Delete "$INSTDIR\uninstall.exe"
@@ -284,4 +298,10 @@ Section "Uninstall"
   keep_data:
 
   RMDir "$INSTDIR"
+  Goto uninstall_done
+  uninstall_editor_failed:
+    MessageBox MB_OK|MB_ICONSTOP "无法移除编辑器跳转扩展。请关闭跳转提示后重试。" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  uninstall_done:
 SectionEnd
