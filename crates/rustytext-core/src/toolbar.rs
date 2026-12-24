@@ -45,7 +45,7 @@ pub fn toolbar_label(rule: &Rule) -> String {
         "reverse" => "反转文本".into(),
         "escape" => "HTML 转义".into(),
         "unescape" => "HTML 反转义".into(),
-        "camel_case" => "驼峰命名".into(),
+        "camel_case" => "小驼峰命名".into(),
         "pascal_case" => "大驼峰命名".into(),
         "lower_case" => "小写单词".into(),
         "start_case" => "首字母大写".into(),

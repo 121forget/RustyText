@@ -29,6 +29,11 @@ RustyText is a native Windows text-selection toolbar rewritten and extended from
 
 ## Recent Updates
 
+### v0.4.1
+
+- **Built-in text action fixes**: word splitting and naming conversions (camelCase, PascalCase, snake_case, kebab-case, CONSTANT_CASE, lower case, upper case, Start Case) now match original TextGO (es-toolkit) — word splitting keeps emoji and handles mixed-script text and non-ASCII digits; Start Case lowercases the rest of each word; Deburr covers more Latin Extended characters and combining marks; HTML unescape decodes zero-padded entities such as `&#039;`.
+- **Toolbar label**: the camelCase action is now titled "小驼峰命名" (lower camel case naming) in the toolbar, making it clearly distinct from Pascal Case.
+
 ### v0.4.0
 
 - **Action groups**: a rule's action can be an action group with a custom name and icon, containing multiple selected actions. Clicking a group in the toolbar opens a secondary panel anchored to that button without hiding the toolbar; click again to collapse it. Groups can also be opened directly from "More".
@@ -76,7 +81,7 @@ Ask questions about selected text, paragraphs, or code. The result window stream
 
 ## Installation
 
-Download the latest `RustyText-0.4.0-setup.exe` from [Releases](https://github.com/121forget/RustyText/releases) and run the installer. You can launch RustyText directly from the final installer page.
+Download the latest `RustyText-0.4.1-setup.exe` from [Releases](https://github.com/121forget/RustyText/releases) and run the installer. You can launch RustyText directly from the final installer page.
 
 ## Relationship with TextGO
 

@@ -29,6 +29,11 @@ RustyText 是在 **TextGO** 基础上重写和扩展的 Windows 原生划词工�
 
 ## 近期版本更新
 
+### v0.4.1
+
+- **内置文本动作修正**：拆分单词、大小驼峰、下划线、短横线、常量、全大写、全小写、首字母大写等命名转换与原始 TextGO（es-toolkit）对齐——拆分单词保留 emoji，正确处理中英混排与非 ASCII 数字；首字母大写会将每个词的其余字母转为小写；去除变音符覆盖更多拉丁扩展字符与组合符号；HTML 反转义支持 `&#039;` 等零填充实体。
+- **工具栏文案**：小驼峰动作在工具栏中的标题由「驼峰命名」改为「小驼峰命名」，与大驼峰命名区分更明确。
+
 ### v0.4.0
 
 - **动作组**：规则动作可以选择「动作组」，自定义名称与图标，并在组内勾选多个动作。工具栏点击动作组后会在按钮位置展开二级面板（此时不收起工具栏），再次点击收起；也可以在「更多」中直接打开。
@@ -76,7 +81,7 @@ RustyText 是在 **TextGO** 基础上重写和扩展的 Windows 原生划词工�
 
 ## 安装
 
-从 [Releases](https://github.com/121forget/RustyText/releases) 下载最新的 `RustyText-0.4.0-setup.exe` 运行安装。安装完成后可在最后一步直接启动 RustyText。
+从 [Releases](https://github.com/121forget/RustyText/releases) 下载最新的 `RustyText-0.4.1-setup.exe` 运行安装。安装完成后可在最后一步直接启动 RustyText。
 
 ## 与 TextGO 的关系
 
