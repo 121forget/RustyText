@@ -61,6 +61,7 @@ CACHEDIR.TAG
 *.jpg
 *.jpeg
 *.csv
+!assets/readme/*.png
 
 # Local workspace metadata and imported reference material
 .obsidian/
