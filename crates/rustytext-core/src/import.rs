@@ -332,8 +332,8 @@ fn collect_native_report(
     for (index, searcher) in config.searchers.iter().enumerate() {
         let (status, message) = if searcher.browser.as_deref().is_some_and(|b| !b.is_empty()) {
             (
-                ImportStatus::Converted,
-                "浏览器选择暂不支持，将使用系统默认浏览器；搜索 URL 保留".to_string(),
+                ImportStatus::Supported,
+                format!("浏览器 {} 与搜索 URL 保留", searcher.browser.as_deref().unwrap_or("")),
             )
         } else {
             (ImportStatus::Supported, "搜索 URL 保留".to_string())
@@ -573,7 +573,6 @@ fn map_legacy_settings(
                 config.searchers = serde_json::from_value(value.clone())
                     .map_err(|e| format!("旧版 searchers 无法解析：{e}"))?;
                 for (i, searcher) in config.searchers.iter().enumerate() {
-                    let has_browser = searcher.browser.as_deref().is_some_and(|b| !b.is_empty());
                     item(
                         items,
                         format!("searchers[{i}]"),
@@ -585,15 +584,11 @@ fn map_legacy_settings(
                                 &searcher.id
                             }
                         ),
-                        if has_browser {
-                            ImportStatus::Converted
+                        ImportStatus::Supported,
+                        if let Some(browser) = searcher.browser.as_deref().filter(|b| !b.is_empty()) {
+                            format!("浏览器 {browser} 与搜索 URL 保留")
                         } else {
-                            ImportStatus::Supported
-                        },
-                        if has_browser {
-                            "浏览器选择将忽略，使用系统默认浏览器；URL 保留"
-                        } else {
-                            "搜索 URL 保留"
+                            "搜索 URL 保留".to_string()
                         },
                     );
                 }
@@ -1844,6 +1839,9 @@ mod tests {
         );
         assert_eq!(find("scripts[0]").status, ImportStatus::Unsupported);
         assert_eq!(find("prompts[0]").status, ImportStatus::Supported);
+        assert_eq!(find("searchers[0]").status, ImportStatus::Supported);
+        assert!(find("searchers[0]").message.contains("edge"));
+        assert_eq!(cfg.searchers[0].browser.as_deref(), Some("edge"));
         assert!(report.applicable);
         assert!(report.issues.is_empty(), "issues={:?}", report.issues);
     }

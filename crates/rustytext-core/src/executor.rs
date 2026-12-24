@@ -65,8 +65,51 @@ pub enum OutputDecision {
     None,
 }
 
-/// Port of the output branch shared by builtin/script executors:
-/// preview first, then explicit outputMode, then the clipboard-only default.
+/// Built-in text processors whose result replaces the current selection by default.
+pub fn is_text_processor_action(action: &str) -> bool {
+    matches!(
+        action,
+        "trim"
+            | "ltrim"
+            | "rtrim"
+            | "reverse"
+            | "escape"
+            | "unescape"
+            | "camel_case"
+            | "pascal_case"
+            | "lower_case"
+            | "start_case"
+            | "upper_case"
+            | "snake_case"
+            | "kebab_case"
+            | "constant_case"
+            | "words"
+            | "deburr"
+    )
+}
+
+/// Output followed by an action when the rule leaves output settings unset.
+/// Every text-producing action owns its default: built-in text processors
+/// replace the selection directly, while LaTeX → OMML keeps the result-window
+/// default and remaining actions copy their result.
+pub fn default_output_for_action(action: &str, result: &str) -> OutputDecision {
+    match action {
+        "" => OutputDecision::None,
+        "latex_to_omml" => OutputDecision::Popup {
+            copy_on_popup: false,
+        },
+        _ if is_text_processor_action(action) => OutputDecision::Replace {
+            text: result.to_string(),
+            clipboard: false,
+        },
+        _ => OutputDecision::Copy {
+            text: result.to_string(),
+        },
+    }
+}
+
+/// Output branch shared by builtin/script executors: preview first, then the
+/// explicit output mode, then the action's own default output.
 pub fn decide_output(rule: &Rule, result: &str) -> OutputDecision {
     if rule.preview == Some(true) {
         return OutputDecision::Preview(result.to_string());
@@ -79,15 +122,13 @@ pub fn decide_output(rule: &Rule, result: &str) -> OutputDecision {
         Some(crate::model::OutputMode::Popup) => OutputDecision::Popup {
             copy_on_popup: rule.clipboard == Some(true),
         },
-        None => {
-            if rule.clipboard == Some(true) {
-                OutputDecision::Copy {
-                    text: result.to_string(),
-                }
-            } else {
-                OutputDecision::None
-            }
-        }
+        None => match rule.clipboard {
+            Some(true) => OutputDecision::Copy {
+                text: result.to_string(),
+            },
+            Some(false) => OutputDecision::None,
+            None => default_output_for_action(&rule.action, result),
+        },
     }
 }
 
@@ -468,9 +509,17 @@ pub fn searcher_urls(template: &str, selection: &str, clipboard: &str) -> Vec<St
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActionPlan {
     CopyToClipboard(String),
+    /// Built-in text result to paste over the current selection.
+    Replace(String),
+    /// Explicitly produce no output and no side effect.
+    NoOutput,
     /// URLs or paths to open through the shell in order (`open_urls`,
-    /// `open_paths`, and searcher expansions).
-    OpenTargets(Vec<String>),
+    /// `open_paths`, and searcher expansions). `browser` is set only by a
+    /// searcher that specifies a browser; `None` uses the system default.
+    OpenTargets {
+        targets: Vec<String>,
+        browser: Option<String>,
+    },
     /// Built-in text result to show in the existing result popup window.
     Popup {
         text: String,
@@ -524,7 +573,16 @@ pub fn plan_rule_action(
         if urls.is_empty() {
             return Err(ActionPlanError::NothingToOpen);
         }
-        return Ok(ActionPlan::OpenTargets(urls));
+        let browser = searcher
+            .browser
+            .as_deref()
+            .map(str::trim)
+            .filter(|browser| !browser.is_empty())
+            .map(str::to_string);
+        return Ok(ActionPlan::OpenTargets {
+            targets: urls,
+            browser,
+        });
     }
 
     match action {
@@ -535,14 +593,20 @@ pub fn plan_rule_action(
             if urls.is_empty() {
                 return Err(ActionPlanError::NothingToOpen);
             }
-            return Ok(ActionPlan::OpenTargets(urls));
+            return Ok(ActionPlan::OpenTargets {
+                targets: urls,
+                browser: None,
+            });
         }
         "open_paths" => {
             let paths = extract_paths(selection);
             if paths.is_empty() {
                 return Err(ActionPlanError::NothingToOpen);
             }
-            return Ok(ActionPlan::OpenTargets(paths));
+            return Ok(ActionPlan::OpenTargets {
+                targets: paths,
+                browser: None,
+            });
         }
         _ => {}
     }
@@ -553,19 +617,18 @@ pub fn plan_rule_action(
     match decide_output(rule, &result) {
         OutputDecision::Preview(_) => Err(ActionPlanError::PreviewNotSupported),
         OutputDecision::Copy { text } => Ok(ActionPlan::CopyToClipboard(text)),
+        OutputDecision::Replace { text, .. } => Ok(ActionPlan::Replace(text)),
         OutputDecision::Popup { copy_on_popup } => Ok(ActionPlan::Popup {
             text: result,
             copy_on_popup,
         }),
         // The LaTeX → OMML converter defaults to the existing result window
-        // when the rule leaves both output mode and clipboard unset.
+        // even when an old rule explicitly disables clipboard copying.
         OutputDecision::None if action == "latex_to_omml" => Ok(ActionPlan::Popup {
             text: result,
             copy_on_popup: false,
         }),
-        OutputDecision::Replace { .. } | OutputDecision::None => {
-            Err(ActionPlanError::UnsupportedOutputMode)
-        }
+        OutputDecision::None => Ok(ActionPlan::NoOutput),
     }
 }
 
@@ -634,6 +697,45 @@ mod tests {
         assert_eq!(decide_output(&rule, "r"), OutputDecision::None);
         rule.clipboard = None;
         assert_eq!(decide_output(&rule, "r"), OutputDecision::None);
+    }
+
+    #[test]
+    fn unset_output_follows_the_action_default() {
+        let mut rule = Rule {
+            action: "reverse".into(),
+            ..Rule::default()
+        };
+        // Built-in text processors replace the selection by default.
+        assert_eq!(
+            decide_output(&rule, "cba"),
+            OutputDecision::Replace {
+                text: "cba".into(),
+                clipboard: false,
+            }
+        );
+        // An explicit "off" still suppresses output.
+        rule.clipboard = Some(false);
+        assert_eq!(decide_output(&rule, "cba"), OutputDecision::None);
+        // A non-text action still copies by default.
+        let copy = Rule {
+            action: "copy".into(),
+            ..Rule::default()
+        };
+        assert_eq!(
+            decide_output(&copy, "abc"),
+            OutputDecision::Copy { text: "abc".into() }
+        );
+        // LaTeX → OMML keeps its result-window default.
+        let latex = Rule {
+            action: "latex_to_omml".into(),
+            ..Rule::default()
+        };
+        assert_eq!(
+            decide_output(&latex, "<m:oMath/>"),
+            OutputDecision::Popup {
+                copy_on_popup: false
+            }
+        );
     }
 
     #[test]
@@ -800,6 +902,7 @@ mod tests {
         config.searchers.push(Searcher {
             id: "go".into(),
             url: "https://go.example/?q={{selection}}".into(),
+            browser: Some("msedge".into()),
             ..Default::default()
         });
         let rule = |action: &str| Rule {
@@ -818,10 +921,10 @@ mod tests {
                 "",
                 &config
             ),
-            Ok(ActionPlan::OpenTargets(vec![
-                "https://a.com/1".into(),
-                "https://b.com/2".into()
-            ]))
+            Ok(ActionPlan::OpenTargets {
+                targets: vec!["https://a.com/1".into(), "https://b.com/2".into()],
+                browser: None,
+            })
         );
         assert_eq!(
             plan_rule_action(&rule("open_urls"), "no links", "", &config),
@@ -829,13 +932,17 @@ mod tests {
         );
         assert_eq!(
             plan_rule_action(&rule("open_paths"), "C:\\Temp\\a.txt", "", &config),
-            Ok(ActionPlan::OpenTargets(vec!["C:\\Temp\\a.txt".into()]))
+            Ok(ActionPlan::OpenTargets {
+                targets: vec!["C:\\Temp\\a.txt".into()],
+                browser: None,
+            })
         );
         assert_eq!(
             plan_rule_action(&rule("searcher-go"), "a b", "", &config),
-            Ok(ActionPlan::OpenTargets(vec![
-                "https://go.example/?q=a%20b".into()
-            ]))
+            Ok(ActionPlan::OpenTargets {
+                targets: vec!["https://go.example/?q=a%20b".into()],
+                browser: Some("msedge".into()),
+            })
         );
         assert_eq!(
             plan_rule_action(&rule("searcher-missing"), "a", "", &config),
@@ -856,15 +963,24 @@ mod tests {
             plan_rule_action(&trim, "  hi  ", "", &config),
             Ok(ActionPlan::CopyToClipboard("hi".into()))
         );
+        // With no output settings, text processors follow their own default
+        // (direct replace over the selection).
         trim.clipboard = None;
         assert_eq!(
             plan_rule_action(&trim, "  hi  ", "", &config),
-            Err(ActionPlanError::UnsupportedOutputMode)
+            Ok(ActionPlan::Replace("hi".into()))
         );
-        trim.output_mode = Some(OutputMode::Replace);
+        // An explicit "off" suppresses output without an error.
+        trim.clipboard = Some(false);
         assert_eq!(
             plan_rule_action(&trim, "  hi  ", "", &config),
-            Err(ActionPlanError::UnsupportedOutputMode)
+            Ok(ActionPlan::NoOutput)
+        );
+        trim.output_mode = Some(OutputMode::Replace);
+        trim.clipboard = None;
+        assert_eq!(
+            plan_rule_action(&trim, "  hi  ", "", &config),
+            Ok(ActionPlan::Replace("hi".into()))
         );
         trim.output_mode = Some(OutputMode::Popup);
         assert_eq!(

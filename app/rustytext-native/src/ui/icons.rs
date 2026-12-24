@@ -32,6 +32,8 @@ pub enum AppIcon {
     Close,
     Record,
     GitHub,
+    Globe,
+    Window,
 }
 
 impl AppIcon {
@@ -121,6 +123,14 @@ impl AppIcon {
             Self::GitHub => include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/assets/icons/github.svg"
+            )),
+            Self::Globe => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/globe.svg"
+            )),
+            Self::Window => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/window.svg"
             )),
         }
     }

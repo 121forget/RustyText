@@ -75,6 +75,11 @@ pub trait ActionOps: Send {
     fn set_clipboard_text(&mut self, text: &str) -> Result<(), String>;
     fn get_clipboard_text(&mut self) -> String;
     fn open_target(&mut self, target: &str) -> Result<(), String>;
+    /// Open a target in a chosen browser; empty `browser` means system default.
+    fn open_target_in_browser(&mut self, target: &str, browser: &str) -> Result<(), String> {
+        let _ = browser;
+        self.open_target(target)
+    }
 }
 
 /// Production platform implementation.
@@ -94,6 +99,15 @@ impl ActionOps for PlatformOps {
             Ok(())
         } else {
             Err("ShellExecuteW failed".into())
+        }
+    }
+
+    fn open_target_in_browser(&mut self, target: &str, browser: &str) -> Result<(), String> {
+        use platform::browser::BrowserOpenError;
+        match platform::open_target_in_browser(target, browser) {
+            Ok(()) => Ok(()),
+            Err(BrowserOpenError::NotFound) => Err("browser_not_found".into()),
+            Err(BrowserOpenError::LaunchFailed) => Err("browser_launch_failed".into()),
         }
     }
 }
@@ -142,6 +156,13 @@ impl ActionError {
         Self {
             code: "open_failed",
             message: "无法打开链接或路径",
+        }
+    }
+
+    fn browser_not_found() -> Self {
+        Self {
+            code: "browser_not_found",
+            message: "未找到指定的浏览器，请检查浏览器设置",
         }
     }
 
@@ -259,6 +280,9 @@ pub struct ActionReport {
     pub pending_prompt: Option<Box<PendingPrompt>>,
     /// Plain text result to show in the existing result window.
     pub popup_text: Option<String>,
+    /// Result that should replace the current selection after the clipboard
+    /// has been written.
+    pub replace_text: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -537,11 +561,18 @@ pub fn execute_rule_action_with(
                     ..Default::default()
                 })
             }
+            OutputDecision::Replace { text, .. } => {
+                ops.set_clipboard_text(&text)
+                    .map_err(|_| ActionError::clipboard())?;
+                Ok(ActionReport {
+                    copied: true,
+                    replace_text: Some(text),
+                    ..Default::default()
+                })
+            }
             OutputDecision::None => Ok(ActionReport::default()),
             OutputDecision::Preview(_) => Err(ActionError::preview_not_supported()),
-            OutputDecision::Replace { .. } | OutputDecision::Popup { .. } => {
-                Err(ActionError::unsupported_output_mode())
-            }
+            OutputDecision::Popup { .. } => Err(ActionError::unsupported_output_mode()),
         };
     }
 
@@ -577,12 +608,12 @@ fn deliver_extension_output(
     output: &str,
     ops: &mut dyn ActionOps,
 ) -> Result<ActionReport, ActionError> {
-    let (copy, popup) = match decide_output(rule, output) {
-        OutputDecision::Copy { .. } => (true, false),
-        OutputDecision::Popup { copy_on_popup } => (copy_on_popup, true),
-        OutputDecision::None => (false, false),
+    let (copy, popup, replace) = match decide_output(rule, output) {
+        OutputDecision::Copy { .. } => (true, false, false),
+        OutputDecision::Popup { copy_on_popup } => (copy_on_popup, true, false),
+        OutputDecision::Replace { .. } => (true, false, true),
+        OutputDecision::None => (false, false, false),
         OutputDecision::Preview(_) => return Err(ActionError::preview_not_supported()),
-        OutputDecision::Replace { .. } => return Err(ActionError::unsupported_output_mode()),
     };
     if copy {
         ops.set_clipboard_text(output)
@@ -591,6 +622,7 @@ fn deliver_extension_output(
     Ok(ActionReport {
         copied: copy,
         popup_text: popup.then(|| output.to_owned()),
+        replace_text: replace.then(|| output.to_owned()),
         ..Default::default()
     })
 }
@@ -663,11 +695,45 @@ fn run_rule_action_inner(
                 Some(text),
             ))
         }
-        ActionPlan::OpenTargets(targets) => {
+        ActionPlan::Replace(text) => {
+            ops.set_clipboard_text(&text)
+                .map_err(|_| ActionError::clipboard())?;
+            let history_text = if is_searcher {
+                Some(text.clone())
+            } else {
+                rustytext_core::executor::builtin_text_result(&rule.action, selection)
+            };
+            Ok((
+                ActionReport {
+                    copied: true,
+                    replace_text: Some(text),
+                    ..Default::default()
+                },
+                history_text,
+            ))
+        }
+        ActionPlan::NoOutput => {
+            let history_text = if is_searcher {
+                None
+            } else {
+                rustytext_core::executor::builtin_text_result(&rule.action, selection)
+            };
+            Ok((ActionReport::default(), history_text))
+        }
+        ActionPlan::OpenTargets { targets, browser } => {
             let mut opened = 0;
             for target in &targets {
-                ops.open_target(target)
-                    .map_err(|_| ActionError::open_failed())?;
+                let result = match browser.as_deref() {
+                    Some(browser) => ops.open_target_in_browser(target, browser),
+                    None => ops.open_target(target),
+                };
+                result.map_err(|err| {
+                    if err == "browser_not_found" {
+                        ActionError::browser_not_found()
+                    } else {
+                        ActionError::open_failed()
+                    }
+                })?;
                 opened += 1;
             }
             let history_text = if is_searcher {
@@ -867,6 +933,13 @@ impl DeliverySink for ActionSink {
                 ) {
                     Ok(report) => {
                         self.stats.actions_ok.fetch_add(1, Ordering::Relaxed);
+                        if report.replace_text.is_some() {
+                            if let Err(code) =
+                                crate::platform::paste_into_window(result.source_window)
+                            {
+                                crate::log_event(&format!("replace output failed code={code}"));
+                            }
+                        }
                         if let Some(pending) = report.pending_prompt {
                             let label = toolbar_label(&rule);
                             self.requests.publish(ToolbarRequest {
@@ -953,6 +1026,7 @@ mod tests {
         clipboard: String,
         written: Vec<String>,
         opened: Vec<String>,
+        opened_with_browser: Vec<(String, String)>,
         fail_clipboard: bool,
         fail_open: bool,
         clipboard_reads: usize,
@@ -978,6 +1052,15 @@ mod tests {
                 return Err("no handler".into());
             }
             self.opened.push(target.to_string());
+            Ok(())
+        }
+
+        fn open_target_in_browser(&mut self, target: &str, browser: &str) -> Result<(), String> {
+            if self.fail_open {
+                return Err("no handler".into());
+            }
+            self.opened_with_browser
+                .push((target.to_string(), browser.to_string()));
             Ok(())
         }
     }
@@ -1203,6 +1286,40 @@ mod tests {
         run_rule_action(&rule("searcher-plain", ""), "x", &config, &mut ops).unwrap();
         assert_eq!(ops.clipboard_reads, 1);
         assert_eq!(ops.opened, vec!["https://plain.example/?q=x"]);
+    }
+
+    #[test]
+    fn searcher_browser_is_passed_to_platform_ops() {
+        let mut config = base_config(ExecutionMode::Toolbar, vec![rule("open_urls", "")]);
+        config.searchers.push(Searcher {
+            id: "edge".into(),
+            url: "https://example.com/?q={{selection}}\nhttps://example.org/?q={{selection}}"
+                .into(),
+            browser: Some("msedge".into()),
+            ..Default::default()
+        });
+        config.searchers.push(Searcher {
+            id: "default".into(),
+            url: "https://plain.example/?q={{selection}}".into(),
+            browser: Some("  ".into()),
+            ..Default::default()
+        });
+        let mut ops = MockOps::default();
+        let report =
+            run_rule_action(&rule("searcher-edge", ""), "hello", &config, &mut ops).unwrap();
+        assert_eq!(report.opened, 2);
+        assert!(ops.opened.is_empty());
+        assert_eq!(
+            ops.opened_with_browser,
+            vec![
+                ("https://example.com/?q=hello".into(), "msedge".into()),
+                ("https://example.org/?q=hello".into(), "msedge".into()),
+            ]
+        );
+        // Whitespace-only browser falls back to the system default handler.
+        run_rule_action(&rule("searcher-default", ""), "x", &config, &mut ops).unwrap();
+        assert_eq!(ops.opened, vec!["https://plain.example/?q=x"]);
+        assert_eq!(ops.opened_with_browser.len(), 2);
     }
 
     #[test]
@@ -1725,14 +1842,17 @@ mod tests {
             history: None,
         };
         let mut ops = MockOps::default();
-        // Probe runtime availability through the plain no-output rule.
+        // Probe runtime availability; an unset output follows the action
+        // default (copy) instead of silently dropping the result.
         let base = rule("script-s1", "");
         let probe = execute_rule_action_with(&base, "x", &config, &mut ops, &services);
         if let Err(err) = &probe {
             assert_eq!(err.code, "script_runtime_missing", "{err:?}");
             return;
         }
-        assert!(ops.written.is_empty(), "no output mode copies nothing");
+        let report = probe.unwrap();
+        assert!(report.copied);
+        assert_eq!(ops.written.last().map(String::as_str), Some("out"));
 
         let mut preview = base.clone();
         preview.preview = Some(true);
@@ -1744,12 +1864,9 @@ mod tests {
         );
         let mut replace = base.clone();
         replace.output_mode = Some(OutputMode::Replace);
-        assert_eq!(
-            execute_rule_action_with(&replace, "x", &config, &mut ops, &services)
-                .unwrap_err()
-                .code,
-            "unsupported_output_mode"
-        );
+        let report = execute_rule_action_with(&replace, "x", &config, &mut ops, &services).unwrap();
+        assert_eq!(report.replace_text.as_deref(), Some("out"));
+        assert_eq!(ops.written.last().map(String::as_str), Some("out"));
         let mut popup = base.clone();
         popup.output_mode = Some(OutputMode::Popup);
         assert_eq!(
@@ -1764,6 +1881,49 @@ mod tests {
             execute_rule_action_with(&with_clip, "x", &config, &mut ops, &services).unwrap();
         assert!(report.copied);
         assert_eq!(ops.written.last().map(String::as_str), Some("out"));
+    }
+
+    #[test]
+    fn builtin_default_output_follows_action_and_supports_replace() {
+        use rustytext_core::model::OutputMode;
+        let config = base_config(ExecutionMode::Toolbar, Vec::new());
+        let mut ops = MockOps::default();
+        let services = ActionServices::default();
+
+        // Unset output: a built-in text processor replaces the selection by default.
+        let report =
+            execute_rule_action_with(&rule("reverse", ""), "abc", &config, &mut ops, &services)
+                .unwrap();
+        assert!(report.copied);
+        assert_eq!(report.replace_text.as_deref(), Some("cba"));
+        assert_eq!(ops.written.last().map(String::as_str), Some("cba"));
+
+        // Explicit copy overrides the action default.
+        let mut copy = rule("reverse", "");
+        copy.clipboard = Some(true);
+        let report = execute_rule_action_with(&copy, "abc", &config, &mut ops, &services).unwrap();
+        assert!(report.copied);
+        assert!(report.replace_text.is_none());
+        assert_eq!(ops.written.last().map(String::as_str), Some("cba"));
+
+        // Direct replace writes the result to the clipboard and asks the
+        // presenter to paste it over the selection.
+        let mut replace = rule("reverse", "");
+        replace.output_mode = Some(OutputMode::Replace);
+        let report =
+            execute_rule_action_with(&replace, "abc", &config, &mut ops, &services).unwrap();
+        assert!(report.copied);
+        assert_eq!(report.replace_text.as_deref(), Some("cba"));
+        assert_eq!(ops.written.last().map(String::as_str), Some("cba"));
+
+        // Explicit "no output" stays silent without an error.
+        let mut silent = rule("reverse", "");
+        silent.clipboard = Some(false);
+        let report =
+            execute_rule_action_with(&silent, "abc", &config, &mut ops, &services).unwrap();
+        assert!(!report.copied);
+        assert!(report.replace_text.is_none());
+        assert!(report.popup_text.is_none());
     }
 
     #[test]

@@ -14,10 +14,10 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rustytext_core::constants::{
-    POPUP_OPACITY_MAX, POPUP_OPACITY_MIN, TOOLBAR_OPACITY_MAX, TOOLBAR_OPACITY_MIN,
+    GROUP_MARK, POPUP_OPACITY_MAX, POPUP_OPACITY_MIN, TOOLBAR_OPACITY_MAX, TOOLBAR_OPACITY_MIN,
 };
 use rustytext_core::gesture::Point;
-use rustytext_core::toolbar::{place_toolbar, MonitorInfo, Rect, ToolbarEntry};
+use rustytext_core::toolbar::{group_actions, place_toolbar, MonitorInfo, Rect, ToolbarEntry};
 
 use windows_sys::Win32::Foundation::{
     GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
@@ -46,8 +46,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 use crate::actions::{
-    execute_rule_action_with, format_action_error, ActionOps, ActionServices, ActionStats,
-    PlatformOps, ToolbarRequest,
+    execute_rule_action_with, format_action_error, ActionOps, ActionReport, ActionServices,
+    ActionStats, PlatformOps, ToolbarRequest,
 };
 use crate::ai::AiEngine;
 use crate::config_cell::ConfigCell;
@@ -268,13 +268,31 @@ impl ToolbarShared {
     }
 }
 
-/// Native layered popup listing toolbar actions that exceed the configured
-/// `toolbarActionCount`. Owned by the toolbar window state; the WndProc
-/// receives the same state pointer through `GWLP_USERDATA`.
+/// Source of the secondary popup page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum PopupMode {
+    #[default]
+    Overflow,
+    Group {
+        group_id: String,
+        /// True when the group was opened from the overflow popup, in which
+        /// case a "返回更多" row is shown at the top.
+        from_overflow: bool,
+    },
+}
+
+/// Native layered popup listing overflow actions or a user-defined action
+/// group. Owned by the toolbar window state; the WndProc receives the same
+/// state pointer through `GWLP_USERDATA`.
 #[derive(Default)]
 struct PopupState {
     hwnd: isize,
     toolbar_hwnd: isize,
+    mode: PopupMode,
+    /// Toolbar hit-test index of the trigger currently owning the popup.
+    open_for: Option<usize>,
+    /// Whether `entries[0]` is a synthetic "返回更多" row.
+    back_row: bool,
     entries: Vec<ToolbarEntry>,
     /// Rows in popup client coordinates.
     item_rects: Vec<Rect>,
@@ -1073,7 +1091,8 @@ unsafe fn update_tooltip(state: &mut ToolbarWindowState, hwnd: HWND) {
     }
     let index = state.hover.unwrap_or(0);
     let is_more = hit_is_more(state, index);
-    if !is_more && state.show_text {
+    let is_trigger = hit_is_trigger(state, index);
+    if !is_trigger && state.show_text {
         hide_tooltip(state);
         return;
     }
@@ -1205,8 +1224,18 @@ fn hit_is_more(state: &ToolbarWindowState, index: usize) -> bool {
     state.more_rect.is_some() && index == state.items.len()
 }
 
+/// Whether a toolbar entry opens a custom action-group page.
+fn entry_opens_group(entry: &ToolbarEntry) -> bool {
+    entry.rule.action.starts_with(GROUP_MARK)
+}
+
+/// Whether `index` opens a secondary popup page ("more" or an action group).
+fn hit_is_trigger(state: &ToolbarWindowState, index: usize) -> bool {
+    hit_is_more(state, index) || state.items.get(index).is_some_and(entry_opens_group)
+}
+
 // ---------------------------------------------------------------------------
-// Overflow "more" popup
+// Overflow "more" and action-group popup
 // ---------------------------------------------------------------------------
 
 /// Pixel metrics of the overflow popup derived from its logical scale.
@@ -1234,6 +1263,66 @@ fn popup_is_open(state: &ToolbarWindowState) -> bool {
     state.popup.open
 }
 
+/// Place a toolbar-triggered page directly under its button. All rectangles
+/// are in physical screen pixels; the popup flips above the trigger near the
+/// bottom edge and remains clamped to its monitor.
+fn popup_position(anchor: Rect, monitor: Rect, size: (i32, i32), scale: f64) -> (i32, i32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let (width, height) = size;
+    let gap = (4.0 * scale).round().max(2.0) as i32;
+    let margin = (8.0 * scale).round().max(4.0) as i32;
+    let min_x = monitor.left + margin;
+    let max_x = (monitor.right - margin - width).max(min_x);
+    let x = (anchor.right - width).clamp(min_x, max_x);
+
+    let min_y = monitor.top + margin;
+    let max_y = (monitor.bottom - margin - height).max(min_y);
+    let below = anchor.bottom + gap;
+    let above = anchor.top - gap - height;
+    let y = if below + height <= monitor.bottom - margin {
+        below
+    } else if above >= min_y {
+        above
+    } else {
+        below
+    }
+    .clamp(min_y, max_y);
+    (x, y)
+}
+
+/// Place a submenu next to the row that opened it, like a native cascading
+/// menu. It flips to the left when the monitor's right edge leaves no room.
+fn submenu_position(anchor: Rect, monitor: Rect, size: (i32, i32), scale: f64) -> (i32, i32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let (width, height) = size;
+    let gap = (2.0 * scale).round().max(1.0) as i32;
+    let margin = (8.0 * scale).round().max(4.0) as i32;
+    let min_x = monitor.left + margin;
+    let max_x = (monitor.right - margin - width).max(min_x);
+    let right = anchor.right + gap;
+    let left = anchor.left - gap - width;
+    let x = if right + width <= monitor.right - margin {
+        right
+    } else if left >= min_x {
+        left
+    } else {
+        right
+    }
+    .clamp(min_x, max_x);
+
+    let min_y = monitor.top + margin;
+    let max_y = (monitor.bottom - margin - height).max(min_y);
+    (x, anchor.top.clamp(min_y, max_y))
+}
+
 fn hide_popup(state: &mut ToolbarWindowState) {
     state.shared.set_popup_rect(None);
     let was_open = state.popup.open;
@@ -1248,7 +1337,11 @@ fn hide_popup(state: &mut ToolbarWindowState) {
             }
         }
     }
+    let toolbar_hwnd = state.popup.toolbar_hwnd as HWND;
     state.popup.open = false;
+    state.popup.mode = PopupMode::Overflow;
+    state.popup.open_for = None;
+    state.popup.back_row = false;
     state.popup.hover = None;
     state.popup.pressed = None;
     state.popup.tracking = false;
@@ -1257,21 +1350,162 @@ fn hide_popup(state: &mut ToolbarWindowState) {
     state.popup.width = 0;
     state.popup.height = 0;
     state.popup.screen_rect = Rect::default();
-}
-
-/// Toggle the overflow popup from the "more" button.
-unsafe fn toggle_popup(toolbar_hwnd: HWND, state: &mut ToolbarWindowState) {
-    if popup_is_open(state) {
-        hide_popup(state);
-    } else {
-        show_popup(toolbar_hwnd, state);
+    if was_open
+        && !toolbar_hwnd.is_null()
+        && state.auto_hide_delay_ms > 0
+        && !state.pointer_inside
+        && !state.items.is_empty()
+        && state.error.is_none()
+    {
+        unsafe {
+            SetTimer(
+                toolbar_hwnd,
+                TIMER_AUTO_HIDE,
+                state.auto_hide_delay_ms,
+                None,
+            );
+        }
     }
 }
 
-/// Lay out, create (lazily), position and show the overflow popup below the
-/// toolbar (above it when there is not enough room below).
-unsafe fn show_popup(toolbar_hwnd: HWND, state: &mut ToolbarWindowState) {
-    if state.overflow.is_empty() {
+/// Toggle the secondary popup from a toolbar trigger (same trigger closes it;
+/// a different trigger replaces the popup content).
+unsafe fn toggle_popup(toolbar_hwnd: HWND, state: &mut ToolbarWindowState, index: usize) {
+    if popup_is_open(state) && state.popup.open_for == Some(index) {
+        hide_popup(state);
+    } else {
+        show_popup(toolbar_hwnd, state, index);
+    }
+}
+
+/// Convert the trigger's toolbar-client rectangle to physical screen pixels.
+fn screen_rect_for_trigger(
+    toolbar_hwnd: HWND,
+    state: &ToolbarWindowState,
+    trigger_index: usize,
+) -> Option<Rect> {
+    let trigger = rect_for_index(state, trigger_index)?;
+    let mut toolbar = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if unsafe { GetWindowRect(toolbar_hwnd, &mut toolbar) } == 0 {
+        return None;
+    }
+    Some(Rect {
+        left: toolbar.left + trigger.left,
+        top: toolbar.top + trigger.top,
+        right: toolbar.left + trigger.right,
+        bottom: toolbar.top + trigger.bottom,
+    })
+}
+
+/// Lay out and show the secondary page for a toolbar trigger.
+unsafe fn show_popup(toolbar_hwnd: HWND, state: &mut ToolbarWindowState, trigger_index: usize) {
+    let Some(anchor) = screen_rect_for_trigger(toolbar_hwnd, state, trigger_index) else {
+        return;
+    };
+    if hit_is_more(state, trigger_index) {
+        present_popup_entries(
+            toolbar_hwnd,
+            state,
+            PopupMode::Overflow,
+            state.overflow.clone(),
+            false,
+            trigger_index,
+            anchor,
+            false,
+        );
+    } else if let Some(group_id) = state
+        .items
+        .get(trigger_index)
+        .filter(|entry| entry_opens_group(entry))
+        .and_then(|entry| entry.rule.action.strip_prefix(GROUP_MARK))
+    {
+        let group_id = group_id.to_string();
+        let config = state.config.load();
+        let entries = group_actions(&config, &group_id);
+        present_popup_entries(
+            toolbar_hwnd,
+            state,
+            PopupMode::Group {
+                group_id,
+                from_overflow: false,
+            },
+            entries,
+            false,
+            trigger_index,
+            anchor,
+            false,
+        );
+    }
+}
+
+/// Replace the current popup with an action group's page.
+unsafe fn show_group_from_popup(
+    toolbar_hwnd: HWND,
+    state: &mut ToolbarWindowState,
+    group_id: &str,
+    popup_index: usize,
+) {
+    let Some(item) = state.popup.item_rects.get(popup_index).copied() else {
+        return;
+    };
+    let anchor = Rect {
+        left: state.popup.screen_rect.left + item.left,
+        top: state.popup.screen_rect.top + item.top,
+        right: state.popup.screen_rect.left + item.right,
+        bottom: state.popup.screen_rect.top + item.bottom,
+    };
+    let config = state.config.load();
+    let mut entries = group_actions(&config, group_id);
+    if entries.is_empty() {
+        return;
+    }
+    let from_overflow = matches!(state.popup.mode, PopupMode::Overflow);
+    if from_overflow {
+        entries.insert(
+            0,
+            ToolbarEntry {
+                rule: rustytext_core::model::Rule::default(),
+                label: "← 返回更多".into(),
+            },
+        );
+    }
+    let open_for = if from_overflow {
+        state.items.len()
+    } else {
+        state.popup.open_for.unwrap_or(state.items.len())
+    };
+    present_popup_entries(
+        toolbar_hwnd,
+        state,
+        PopupMode::Group {
+            group_id: group_id.to_string(),
+            from_overflow,
+        },
+        entries,
+        from_overflow,
+        open_for,
+        anchor,
+        true,
+    );
+}
+
+unsafe fn present_popup_entries(
+    toolbar_hwnd: HWND,
+    state: &mut ToolbarWindowState,
+    mode: PopupMode,
+    entries: Vec<ToolbarEntry>,
+    back_row: bool,
+    anchor_index: usize,
+    anchor: Rect,
+    submenu: bool,
+) {
+    if entries.is_empty() {
+        hide_popup(state);
         return;
     }
     let config = state.config.load();
@@ -1282,9 +1516,12 @@ unsafe fn show_popup(toolbar_hwnd: HWND, state: &mut ToolbarWindowState) {
         return;
     };
     replace_popup_font(&mut state.popup, font, owned);
+    state.popup.mode = mode;
+    state.popup.open_for = Some(anchor_index);
+    state.popup.back_row = back_row;
     state.popup.scale = pscale;
     state.popup.monitor_scale = monitor_scale;
-    state.popup.entries = state.overflow.clone();
+    state.popup.entries = entries;
     state.popup.hover = None;
     state.popup.pressed = None;
     state.popup.tracking = false;
@@ -1310,30 +1547,15 @@ unsafe fn show_popup(toolbar_hwnd: HWND, state: &mut ToolbarWindowState) {
         });
     }
 
-    let mut tb: RECT = std::mem::zeroed();
-    let _ = GetWindowRect(toolbar_hwnd, &mut tb);
     let monitor = monitor_for(Point::new(
-        ((tb.left + tb.right) / 2) as f64,
-        ((tb.top + tb.bottom) / 2) as f64,
+        ((anchor.left + anchor.right) as f64) / 2.0,
+        ((anchor.top + anchor.bottom) as f64) / 2.0,
     ));
-    let monitor_rect = monitor.rect;
-    let gap_y = (4.0 * monitor_scale).round().max(2.0) as i32;
-    let margin = (8.0 * monitor_scale).round() as i32;
-    // Right-align to the toolbar, mirroring the menu anchored to the far-right
-    // trigger; fall back above the toolbar near the bottom of the monitor.
-    let mut x = tb.right - width;
-    let mut y = tb.bottom + gap_y;
-    if y + height > monitor_rect.bottom - margin {
-        let above = tb.top - gap_y - height;
-        if above >= monitor_rect.top + margin {
-            y = above;
-        } else {
-            y = (monitor_rect.bottom - margin - height).max(monitor_rect.top + margin);
-        }
-    }
-    let min_x = monitor_rect.left + margin;
-    let max_x = (monitor_rect.right - margin - width).max(min_x);
-    x = x.clamp(min_x, max_x);
+    let (x, y) = if submenu {
+        submenu_position(anchor, monitor.rect, (width, height), monitor_scale)
+    } else {
+        popup_position(anchor, monitor.rect, (width, height), monitor_scale)
+    };
 
     if state.popup.hwnd == 0 {
         let hinstance = GetModuleHandleW(std::ptr::null());
@@ -1455,17 +1677,24 @@ fn render_popup(state: &ToolbarWindowState) {
             palette.text
         };
         let icon_x = rect.left + row_pad;
-        draw_action_icon(
-            &mut surface,
-            crate::action_icons::rule_icon_source(&entry.rule),
-            icon_x,
-            rect.top + (rect.height() - icon_px) / 2,
-            icon_px,
-            text_color,
-            255,
-        );
+        let is_back_row = popup.back_row && index == 0;
+        if !is_back_row {
+            draw_action_icon(
+                &mut surface,
+                crate::action_icons::rule_icon_source(&entry.rule),
+                icon_x,
+                rect.top + (rect.height() - icon_px) / 2,
+                icon_px,
+                text_color,
+                255,
+            );
+        }
         if let Some(text) = unsafe { rasterize_text(popup.font, &entry.label) } {
-            let text_x = icon_x + icon_px + gap;
+            let text_x = if is_back_row {
+                icon_x
+            } else {
+                icon_x + icon_px + gap
+            };
             let text_y = rect.top + ((rect.height() - text.measured_height) / 2).max(0);
             surface.blend_mask(
                 text_x - text.pad,
@@ -1575,7 +1804,22 @@ unsafe extern "system" fn popup_wnd_proc(
                     .is_some_and(|r| r.contains(x, y))
             });
             if let Some(index) = index {
+                if state.popup.back_row && index == 0 {
+                    let toolbar_hwnd = state.popup.toolbar_hwnd as HWND;
+                    unsafe {
+                        show_popup(toolbar_hwnd, state, state.items.len());
+                    }
+                    return 0;
+                }
                 if let Some(entry) = state.popup.entries.get(index).cloned() {
+                    if entry_opens_group(&entry) {
+                        let group_id = entry.rule.action.trim_start_matches(GROUP_MARK);
+                        let toolbar_hwnd = state.popup.toolbar_hwnd as HWND;
+                        unsafe {
+                            show_group_from_popup(toolbar_hwnd, state, group_id, index);
+                        }
+                        return 0;
+                    }
                     let toolbar_hwnd = state.popup.toolbar_hwnd as HWND;
                     unsafe {
                         execute_entry(toolbar_hwnd, state, entry);
@@ -1661,7 +1905,9 @@ unsafe extern "system" fn toolbar_wnd_proc(
         WM_LBUTTONDOWN => {
             let (x, y) = (loword_x(lparam), hiword_y(lparam));
             if let Some(index) = hit_test(state, x, y) {
-                if popup_is_open(state) && !hit_is_more(state, index) {
+                // The active trigger is handled on LBUTTONUP so clicking it
+                // again closes the secondary page instead of hidden-then-open.
+                if popup_is_open(state) && !hit_is_trigger(state, index) {
                     hide_popup(state);
                 }
                 state.pressed = Some(index);
@@ -1687,9 +1933,9 @@ unsafe extern "system" fn toolbar_wnd_proc(
             let index =
                 pressed.filter(|i| rect_for_index(state, *i).is_some_and(|r| r.contains(x, y)));
             if let Some(index) = index {
-                if hit_is_more(state, index) {
+                if hit_is_trigger(state, index) {
                     unsafe {
-                        toggle_popup(hwnd, state);
+                        toggle_popup(hwnd, state, index);
                     }
                     render_window(hwnd, state);
                 } else {
@@ -1827,11 +2073,24 @@ unsafe fn execute_entry(hwnd: HWND, state: &mut ToolbarWindowState, entry: Toolb
         Ok(report) => {
             state.stats.actions_ok.fetch_add(1, Ordering::Relaxed);
             use crate::result_popup::ResultRequest;
-            let request = report
-                .pending_prompt
+            let ActionReport {
+                pending_prompt,
+                ai_session_id,
+                popup_text,
+                replace_text,
+                ..
+            } = report;
+            if replace_text.is_some() {
+                if let Err(code) = crate::platform::paste_into_window(state.source_window) {
+                    crate::log_event(&format!("replace output failed code={code}"));
+                    show_error_for_state(hwnd, state, "无法直接替换，结果已复制到剪贴板");
+                    return;
+                }
+            }
+            let request = pending_prompt
                 .map(|draft| ResultRequest::PendingPrompt(Arc::from(draft)))
-                .or_else(|| report.ai_session_id.map(ResultRequest::Session))
-                .or_else(|| report.popup_text.map(ResultRequest::Text));
+                .or_else(|| ai_session_id.map(ResultRequest::Session))
+                .or_else(|| popup_text.map(ResultRequest::Text));
             if let Some(request) = request {
                 if let Err(err) =
                     open_result(state, request, &entry.label, anchor, &config.settings)
@@ -2769,5 +3028,82 @@ mod tests {
         assert_eq!(TOOLBAR_WINDOW_TITLE, "RustyText Toolbar");
         // Guard against accidental removal of the delivery-plan import.
         let _ = DeliveryPlan::Skip(rustytext_core::toolbar::DeliverySkip::EmptySelection);
+    }
+
+    #[test]
+    fn toolbar_popup_opens_below_trigger_and_aligns_to_its_right_edge() {
+        let anchor = Rect {
+            left: 400,
+            top: 100,
+            right: 480,
+            bottom: 132,
+        };
+        let monitor = Rect {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 900,
+        };
+
+        assert_eq!(popup_position(anchor, monitor, (240, 180), 1.0), (240, 136));
+    }
+
+    #[test]
+    fn toolbar_popup_flips_above_near_monitor_bottom() {
+        let anchor = Rect {
+            left: 400,
+            top: 760,
+            right: 480,
+            bottom: 790,
+        };
+        let monitor = Rect {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 900,
+        };
+
+        assert_eq!(popup_position(anchor, monitor, (240, 180), 1.0), (240, 576));
+    }
+
+    #[test]
+    fn cascading_group_popup_flips_left_at_monitor_edge() {
+        let anchor = Rect {
+            left: 700,
+            top: 130,
+            right: 760,
+            bottom: 160,
+        };
+        let monitor = Rect {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+
+        assert_eq!(
+            submenu_position(anchor, monitor, (200, 120), 1.0),
+            (498, 130)
+        );
+    }
+
+    #[test]
+    fn action_group_entry_is_a_popup_trigger_not_an_executable_action() {
+        let mut group_entry = entry("复制");
+        assert!(!entry_opens_group(&group_entry));
+        group_entry.rule.action = "group-code".into();
+        assert!(entry_opens_group(&group_entry));
+        assert_eq!(PopupMode::default(), PopupMode::Overflow);
+        let mode = PopupMode::Group {
+            group_id: "code".into(),
+            from_overflow: true,
+        };
+        assert_eq!(
+            mode,
+            PopupMode::Group {
+                group_id: "code".into(),
+                from_overflow: true
+            }
+        );
     }
 }

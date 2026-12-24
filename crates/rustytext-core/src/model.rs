@@ -141,6 +141,46 @@ pub struct Rule {
     pub extra: Map<String, Value>,
 }
 
+/// One action inside an [`ActionGroup`]. Output settings belong to the item
+/// itself; the group and the rule pointing to it carry no output semantics.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupAction {
+    #[serde(default)]
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_mode: Option<OutputMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<bool>,
+    #[serde(default, flatten, skip_serializing_if = "is_empty_map")]
+    pub extra: Map<String, Value>,
+}
+
+/// A user-defined secondary toolbar page, analogous to the built-in "more"
+/// overflow menu. Referenced by a rule via `group-<id>`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionGroup {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub actions: Vec<GroupAction>,
+    #[serde(default, flatten, skip_serializing_if = "is_empty_map")]
+    pub extra: Map<String, Value>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Shortcut {
@@ -465,6 +505,8 @@ pub struct ConfigFile {
     pub lmstudio_host: String,
     #[serde(default)]
     pub settings: Settings,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_groups: Vec<ActionGroup>,
     #[serde(default, flatten, skip_serializing_if = "is_empty_map")]
     pub extra: Map<String, Value>,
 }
