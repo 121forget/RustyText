@@ -9,8 +9,8 @@ use rustytext_core::config::{
 };
 use rustytext_core::matcher::{BUILTIN_CASES, PROGRAMMING_CASES};
 use rustytext_core::model::{
-    ConfigFile, DisplayMode, ExecutionMode, Model, OutputMode, Predicate, Prompt, Regexp, Rule,
-    Script, ScriptLang, Searcher, Shortcut, NATURAL_CASES,
+    ActionGroup, ConfigFile, DisplayMode, ExecutionMode, GroupAction, Model, OutputMode, Predicate,
+    Prompt, Regexp, Rule, Script, ScriptLang, Searcher, Shortcut, NATURAL_CASES,
 };
 use rustytext_core::shortcut::{
     classify_shortcut, is_mouse_shortcut, KeyboardShortcut, ShortcutKind, MOD_ALT, MOD_CONTROL,
@@ -215,8 +215,22 @@ pub fn field_specs(config: &ConfigFile) -> Vec<FieldSpec> {
                 format!("rule:{si}:{ri}:action"),
                 rule.action.clone(),
                 false,
-                "如 copy / open_urls / searcher-<id> / prompt-<id>",
+                "如 copy / open_urls / searcher-<id> / prompt-<id> / group-<id>",
                 Some(format!("{base}.action")),
+            );
+            let group_name = rule
+                .action
+                .strip_prefix(rustytext_core::constants::GROUP_MARK)
+                .and_then(|id| config.action_groups.iter().find(|g| g.id == id))
+                .map(|g| g.name.clone())
+                .unwrap_or_default();
+            push(
+                &mut out,
+                format!("rule:{si}:{ri}:group_name"),
+                group_name,
+                false,
+                "动作组名称",
+                None,
             );
         }
     }
@@ -387,6 +401,14 @@ pub fn field_specs(config: &ConfigFile) -> Vec<FieldSpec> {
             searcher.id.clone(),
             false,
             "搜索 id（用于 searcher-<id>）",
+            None,
+        );
+        push(
+            &mut out,
+            format!("searcher:{si}:browser"),
+            searcher.browser.clone().unwrap_or_default(),
+            false,
+            "留空则使用默认浏览器",
             None,
         );
         push(
@@ -677,6 +699,20 @@ pub fn apply_field(config: &mut ConfigFile, key: &str, value: &str) -> Result<()
                         "id" => rule.id = value.to_string(),
                         "case" => rule.case = value.to_string(),
                         "action" => rule.action = value.to_string(),
+                        "group_name" => {
+                            let group_id = rule
+                                .action
+                                .strip_prefix(rustytext_core::constants::GROUP_MARK)
+                                .map(str::to_string);
+                            if let Some(id) = group_id {
+                                if let Some(group) =
+                                    config.action_groups.iter_mut().find(|g| g.id == id)
+                                {
+                                    group.name = value.to_string();
+                                }
+                            }
+                            return Ok(());
+                        }
                         _ => return Err("未知规则字段".into()),
                     }
                     Ok(())
@@ -768,6 +804,10 @@ pub fn apply_field(config: &mut ConfigFile, key: &str, value: &str) -> Result<()
                         .ok_or_else(|| "条目已不存在".to_string())?;
                     match *parts.get(2).ok_or_else(|| "未知字段".to_string())? {
                         "id" => searcher.id = value.to_string(),
+                        "browser" => {
+                            let browser = value.trim();
+                            searcher.browser = (!browser.is_empty()).then(|| browser.to_string());
+                        }
                         "url" => searcher.url = value.to_string(),
                         _ => return Err("未知搜索字段".into()),
                     }
@@ -827,6 +867,7 @@ pub fn field_label(key: &str) -> &'static str {
         "secret:ollama_host" => "Ollama 地址",
         "secret:lmstudio_host" => "LM Studio 地址",
         other => match other.split(':').nth(3) {
+            Some("group_name") => "动作组名称",
             Some("id") => "规则 ID",
             Some("case") => "文本类型 / 条件 case",
             Some("action") => "动作 action",
@@ -841,6 +882,7 @@ pub fn field_label(key: &str) -> &'static str {
                 Some("max_tokens") => "最大令牌数",
                 Some("temperature") => "温度",
                 Some("top_p") => "Top-P",
+                Some("browser") => "浏览器",
                 Some("url") => "URL 模板",
                 Some("name") => "服务名",
                 Some("base_url") => "Base URL",
@@ -874,12 +916,31 @@ pub fn issue_path_for_key(config: &ConfigFile, key: &str) -> Option<String> {
                 "rule" => {
                     let ri = parts.get(2).and_then(|v| v.parse::<usize>().ok())?;
                     let name = config.shortcuts.keys().nth(index)?;
-                    Some(format!("shortcuts.{name}.rules[{ri}].{}", parts.get(3)?))
+                    let field = parts.get(3)?;
+                    if *field == "group_name" {
+                        let group_id = config
+                            .shortcuts
+                            .get(name)
+                            .and_then(|section| section.rules.get(ri))
+                            .and_then(|rule| {
+                                rule.action
+                                    .strip_prefix(rustytext_core::constants::GROUP_MARK)
+                            })?;
+                        let gi = config
+                            .action_groups
+                            .iter()
+                            .position(|group| group.id == group_id)?;
+                        return Some(format!("actionGroups[{gi}].name"));
+                    }
+                    Some(format!("shortcuts.{name}.rules[{ri}].{field}"))
                 }
                 "prompt" => Some(format!("prompts[{index}]")),
-                "searcher" => {
-                    (parts.get(2) == Some(&"url")).then(|| format!("searchers[{index}].url"))
-                }
+                "searcher" => match parts.get(2).copied() {
+                    Some(field @ ("url" | "browser")) => {
+                        Some(format!("searchers[{index}].{field}"))
+                    }
+                    _ => None,
+                },
                 _ => None,
             }
         }
@@ -961,6 +1022,7 @@ pub fn remove_rule(config: &mut ConfigFile, name: &str, index: usize) {
             section.rules.remove(index);
         }
     }
+    prune_unused_groups(config);
 }
 
 pub fn move_rule(config: &mut ConfigFile, name: &str, index: usize, delta: isize) {
@@ -989,11 +1051,8 @@ pub fn cycle_rule_display(rule: &mut Rule) {
 }
 
 pub fn cycle_rule_output(rule: &mut Rule) {
-    rule.output_mode = match rule.output_mode {
-        None => Some(OutputMode::Replace),
-        Some(OutputMode::Replace) => Some(OutputMode::Popup),
-        Some(OutputMode::Popup) => None,
-    };
+    let next = rule_output(rule).next();
+    set_action_output(&mut rule.output_mode, &mut rule.clipboard, next);
 }
 
 pub fn toggle_rule_flag(rule: &mut Rule, flag: &str) {
@@ -1015,6 +1074,301 @@ pub fn rule_flag_label(value: Option<bool>) -> &'static str {
         None => "默认",
         Some(true) => "开",
         Some(false) => "关",
+    }
+}
+
+// -- Unified output policy -------------------------------------------------
+
+/// Output policy shared by rule rows and action-group items. `Follow` keeps
+/// the action's own default output; the other variants explicitly override it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionOutput {
+    /// Use whatever the action produces by default.
+    Follow,
+    /// Copy the result to the clipboard.
+    Copy,
+    /// Show the result in the result window.
+    Popup,
+    /// Show the result window and copy the result.
+    PopupCopy,
+    /// Paste the result over the current selection.
+    Replace,
+    /// Explicitly produce no output.
+    Silent,
+}
+
+impl ActionOutput {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Follow => "跟随动作",
+            Self::Copy => "复制",
+            Self::Popup => "弹窗",
+            Self::PopupCopy => "弹窗 + 复制",
+            Self::Replace => "直接替换",
+            Self::Silent => "无输出",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Follow => Self::Copy,
+            Self::Copy => Self::Popup,
+            Self::Popup => Self::PopupCopy,
+            Self::PopupCopy => Self::Replace,
+            Self::Replace => Self::Silent,
+            Self::Silent => Self::Follow,
+        }
+    }
+}
+
+/// Label for the output button. `Follow` appends the action's own default so
+/// the effective behavior stays visible before clicking through options.
+pub fn action_output_label(action: &str, output: ActionOutput) -> String {
+    match output {
+        ActionOutput::Follow => {
+            let default = if action == "latex_to_omml" {
+                "弹窗"
+            } else if action == "open_urls"
+                || action == "open_paths"
+                || action.starts_with("searcher-")
+            {
+                "打开"
+            } else if action.starts_with("prompt-") {
+                "结果窗口"
+            } else if rustytext_core::executor::is_text_processor_action(action) {
+                "直接替换"
+            } else {
+                "复制"
+            };
+            format!("跟随动作（{default}）")
+        }
+        other => other.label().to_string(),
+    }
+}
+
+pub fn action_output(output_mode: Option<OutputMode>, clipboard: Option<bool>) -> ActionOutput {
+    match (output_mode, clipboard) {
+        (Some(OutputMode::Replace), _) => ActionOutput::Replace,
+        (Some(OutputMode::Popup), Some(true)) => ActionOutput::PopupCopy,
+        (Some(OutputMode::Popup), _) => ActionOutput::Popup,
+        (None, Some(true)) => ActionOutput::Copy,
+        (None, Some(false)) => ActionOutput::Silent,
+        (None, None) => ActionOutput::Follow,
+    }
+}
+
+pub fn set_action_output(
+    output_mode: &mut Option<OutputMode>,
+    clipboard: &mut Option<bool>,
+    output: ActionOutput,
+) {
+    match output {
+        ActionOutput::Follow => {
+            *output_mode = None;
+            *clipboard = None;
+        }
+        ActionOutput::Copy => {
+            *output_mode = None;
+            *clipboard = Some(true);
+        }
+        ActionOutput::Popup => {
+            *output_mode = Some(OutputMode::Popup);
+            *clipboard = None;
+        }
+        ActionOutput::PopupCopy => {
+            *output_mode = Some(OutputMode::Popup);
+            *clipboard = Some(true);
+        }
+        ActionOutput::Replace => {
+            *output_mode = Some(OutputMode::Replace);
+            *clipboard = None;
+        }
+        ActionOutput::Silent => {
+            *output_mode = None;
+            *clipboard = Some(false);
+        }
+    }
+}
+
+pub fn rule_output(rule: &Rule) -> ActionOutput {
+    action_output(rule.output_mode, rule.clipboard)
+}
+
+pub fn group_action_output(item: &GroupAction) -> ActionOutput {
+    action_output(item.output_mode, item.clipboard)
+}
+
+pub fn set_group_action_output(
+    config: &mut ConfigFile,
+    group_id: &str,
+    index: usize,
+    output: ActionOutput,
+) {
+    let Some(group) = config
+        .action_groups
+        .iter_mut()
+        .find(|group| group.id == group_id)
+    else {
+        return;
+    };
+    let Some(item) = group.actions.get_mut(index) else {
+        return;
+    };
+    set_action_output(&mut item.output_mode, &mut item.clipboard, output);
+    item.preview = None;
+}
+
+pub fn action_is_group(action: &str) -> bool {
+    action.starts_with(rustytext_core::constants::GROUP_MARK)
+}
+
+pub fn group_id_for_rule(config: &ConfigFile, shortcut: &str, ri: usize) -> Option<String> {
+    let action = config
+        .shortcuts
+        .get(shortcut)
+        .and_then(|section| section.rules.get(ri))
+        .map(|rule| rule.action.as_str())?;
+    action
+        .strip_prefix(rustytext_core::constants::GROUP_MARK)
+        .map(str::to_string)
+}
+
+pub fn group_display(config: &ConfigFile, action: &str) -> Option<String> {
+    let id = action.strip_prefix(rustytext_core::constants::GROUP_MARK)?;
+    config
+        .action_groups
+        .iter()
+        .find(|group| group.id == id)
+        .map(|group| format!("{}（{} 项）", group.name, group.actions.len()))
+}
+
+/// Create (or reuse) the group owned by `shortcut.rules[ri]` and bind the rule
+/// to `group-<id>`. Returns the group id.
+pub fn ensure_rule_group(config: &mut ConfigFile, shortcut: &str, ri: usize) -> String {
+    if let Some(id) = group_id_for_rule(config, shortcut, ri) {
+        if let Some(group) = config.action_groups.iter().find(|g| g.id == id) {
+            return group.id.clone();
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut id = format!("g{:x}", stamp & 0xFFFF_FFFF);
+    let mut suffix = 1u32;
+    while config.action_groups.iter().any(|g| g.id == id) {
+        id = format!("g{:x}{suffix}", stamp & 0xFFFF_FFFF);
+        suffix += 1;
+    }
+    if let Some(rule) = config
+        .shortcuts
+        .get_mut(shortcut)
+        .and_then(|section| section.rules.get_mut(ri))
+    {
+        if rule.id.is_empty() {
+            rule.id = id.clone();
+        }
+        rule.action = format!("{}{}", rustytext_core::constants::GROUP_MARK, id);
+    }
+    config.action_groups.push(ActionGroup {
+        id: id.clone(),
+        ..Default::default()
+    });
+    id
+}
+
+/// Remove the group owned by `shortcut.rules[ri]` if no other rule references
+/// it, and restore the rule's action to `prev_action`.
+pub fn remove_rule_group(config: &mut ConfigFile, shortcut: &str, ri: usize, prev_action: &str) {
+    let group_id = group_id_for_rule(config, shortcut, ri);
+    if let Some(rule) = config
+        .shortcuts
+        .get_mut(shortcut)
+        .and_then(|section| section.rules.get_mut(ri))
+    {
+        rule.action = prev_action.to_string();
+    }
+    if let Some(id) = group_id {
+        remove_group_if_unused(config, &id);
+    }
+}
+
+pub fn remove_group_if_unused(config: &mut ConfigFile, group_id: &str) {
+    let action = format!("{}{}", rustytext_core::constants::GROUP_MARK, group_id);
+    let still_used = config
+        .shortcuts
+        .values()
+        .any(|section| section.rules.iter().any(|rule| rule.action == action));
+    if !still_used {
+        config.action_groups.retain(|group| group.id != group_id);
+    }
+}
+
+/// Prune action groups no longer referenced by any rule (e.g. after deletion).
+pub fn prune_unused_groups(config: &mut ConfigFile) {
+    let ids: Vec<String> = config
+        .action_groups
+        .iter()
+        .map(|group| group.id.clone())
+        .collect();
+    for id in ids {
+        remove_group_if_unused(config, &id);
+    }
+}
+
+/// Toggle one action in a group. Newly added items leave output settings
+/// unset, so their output follows the action's own default; each item can
+/// override it later.
+/// Returns `true` if the action was added, `false` if removed.
+pub fn toggle_group_action(config: &mut ConfigFile, group_id: &str, action: &str) -> bool {
+    let Some(group) = config
+        .action_groups
+        .iter_mut()
+        .find(|group| group.id == group_id)
+    else {
+        return false;
+    };
+    if let Some(index) = group.actions.iter().position(|item| item.action == action) {
+        group.actions.remove(index);
+        return false;
+    }
+    if group.actions.len() >= rustytext_core::constants::GROUP_ACTIONS_MAX {
+        return false;
+    }
+    group.actions.push(GroupAction {
+        action: action.to_string(),
+        ..Default::default()
+    });
+    true
+}
+
+pub fn move_group_action(config: &mut ConfigFile, group_id: &str, index: usize, delta: isize) {
+    let Some(group) = config
+        .action_groups
+        .iter_mut()
+        .find(|group| group.id == group_id)
+    else {
+        return;
+    };
+    let Some(target) = (index as isize).checked_add(delta) else {
+        return;
+    };
+    if target < 0 || target as usize >= group.actions.len() {
+        return;
+    }
+    group.actions.swap(index, target as usize);
+}
+
+pub fn remove_group_action(config: &mut ConfigFile, group_id: &str, index: usize) {
+    let Some(group) = config
+        .action_groups
+        .iter_mut()
+        .find(|group| group.id == group_id)
+    else {
+        return;
+    };
+    if index < group.actions.len() {
+        group.actions.remove(index);
     }
 }
 
@@ -1283,7 +1637,7 @@ pub fn move_provider(config: &mut ConfigFile, index: usize, delta: isize) {
 }
 
 /// Action suggestions shown as a hint in the rules editor.
-pub const ACTION_HINTS: &str = "动作：copy、open_urls、open_paths、go_to_location（跳到编辑器，仅工具栏点击，选中 文件:行[:列]）、命名/文本转换（camel_case、snake_case、deburr 等）、latex_to_omml（LaTeX 转 OMML）、searcher-<id>、prompt-<id>、script-<id>；cut/paste/replace 暂不支持，popup 使用结果弹窗，latex_to_omml 未配置时默认打开结果弹窗";
+pub const ACTION_HINTS: &str = "动作：copy、open_urls、open_paths、go_to_location（跳到编辑器，仅工具栏点击，选中 文件:行[:列]）、命名/文本转换（camel_case、snake_case、deburr 等）、latex_to_omml（LaTeX 转 OMML）、searcher-<id>、prompt-<id>、script-<id>；cut/paste 暂不支持；输出默认跟随动作（内置文本处理动作默认直接替换，latex_to_omml 默认打开结果弹窗，其余默认复制），可切换为复制、弹窗、弹窗+复制、直接替换或无输出";
 /// Case suggestions shown as a hint in the rules editor.
 pub const CASE_HINTS: &str = "case：内置类型（url/email/numbers/latex/camel_case 等）、自然语言（en/zh/ja 等，Lingua）、编程语言（py/rs/js 等，启发式）、regexp-<id>、predicate-<id>（JS 条件）、model-<id>（推断暂不支持）或留空匹配全部";
 
@@ -1872,6 +2226,7 @@ mod tests {
         });
         cfg.searchers.push(Searcher {
             id: "s1".into(),
+            browser: Some("msedge".into()),
             url: "https://example.com/?q={{selection}}".into(),
             ..Default::default()
         });
@@ -1923,6 +2278,7 @@ mod tests {
             "rule:0:1:action",
             "prompt:0:provider",
             "prompt:0:prompt",
+            "searcher:0:browser",
             "searcher:0:url",
             "provider:0:base_url",
             "secret:openai",
@@ -1935,6 +2291,20 @@ mod tests {
             apply_field(&mut cfg, &spec.key, &spec.value).unwrap();
         }
         assert_eq!(cfg, sample());
+    }
+
+    #[test]
+    fn searcher_browser_field_trims_and_clears_to_default() {
+        let mut cfg = sample();
+        apply_field(&mut cfg, "searcher:0:browser", "  chrome  ").unwrap();
+        assert_eq!(cfg.searchers[0].browser.as_deref(), Some("chrome"));
+        apply_field(&mut cfg, "searcher:0:browser", "   ").unwrap();
+        assert_eq!(cfg.searchers[0].browser, None);
+        assert_eq!(field_label("searcher:0:browser"), "浏览器");
+        assert_eq!(
+            issue_path_for_key(&cfg, "searcher:0:browser").as_deref(),
+            Some("searchers[0].browser")
+        );
     }
 
     #[test]
@@ -2254,11 +2624,22 @@ mod tests {
         assert_eq!(rule.display_mode, None);
 
         cycle_rule_output(&mut rule);
-        assert_eq!(rule.output_mode, Some(OutputMode::Replace));
+        assert_eq!(rule_output(&rule), ActionOutput::Copy);
+        assert_eq!(rule.clipboard, Some(true));
         cycle_rule_output(&mut rule);
+        assert_eq!(rule_output(&rule), ActionOutput::Popup);
         assert_eq!(rule.output_mode, Some(OutputMode::Popup));
         cycle_rule_output(&mut rule);
+        assert_eq!(rule_output(&rule), ActionOutput::PopupCopy);
+        cycle_rule_output(&mut rule);
+        assert_eq!(rule_output(&rule), ActionOutput::Replace);
+        assert_eq!(rule.output_mode, Some(OutputMode::Replace));
+        cycle_rule_output(&mut rule);
+        assert_eq!(rule_output(&rule), ActionOutput::Silent);
+        cycle_rule_output(&mut rule);
+        assert_eq!(rule_output(&rule), ActionOutput::Follow);
         assert_eq!(rule.output_mode, None);
+        assert_eq!(rule.clipboard, None);
 
         for flag in ["preview", "history", "clipboard"] {
             toggle_rule_flag(&mut rule, flag);
@@ -2369,5 +2750,53 @@ mod tests {
         let lines = validate_draft(&prepared, &errors);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("工具栏最多显示动作数"));
+    }
+
+    #[test]
+    fn action_group_composer_roundtrip_and_cleanup() {
+        let mut cfg = sample();
+        let shortcut = rustytext_core::constants::DRAG_SHORTCUT;
+        cfg.shortcuts.insert(
+            shortcut.into(),
+            Shortcut {
+                rules: vec![Rule {
+                    action: "copy".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let id = ensure_rule_group(&mut cfg, shortcut, 0);
+        assert_eq!(
+            cfg.shortcuts[shortcut].rules[0].action,
+            format!("group-{id}")
+        );
+        assert_eq!(cfg.action_groups.len(), 1);
+        assert!(apply_field(&mut cfg, "rule:0:0:group_name", "代码处理组").is_ok());
+        assert_eq!(cfg.action_groups[0].name, "代码处理组");
+        assert_eq!(
+            group_display(&cfg, &cfg.shortcuts[shortcut].rules[0].action).as_deref(),
+            Some("代码处理组（0 项）")
+        );
+        assert!(toggle_group_action(&mut cfg, &id, "trim"));
+        assert!(toggle_group_action(&mut cfg, &id, "snake_case"));
+        assert_eq!(
+            group_action_output(&cfg.action_groups[0].actions[0]),
+            ActionOutput::Follow
+        );
+        set_group_action_output(&mut cfg, &id, 1, ActionOutput::PopupCopy);
+        assert_eq!(
+            group_action_output(&cfg.action_groups[0].actions[1]),
+            ActionOutput::PopupCopy
+        );
+        move_group_action(&mut cfg, &id, 1, -1);
+        assert_eq!(cfg.action_groups[0].actions[0].action, "snake_case");
+        assert!(!toggle_group_action(&mut cfg, &id, "trim"));
+        assert_eq!(cfg.action_groups[0].actions.len(), 1);
+        assert!(validate_draft(&cfg, &[]).is_empty());
+
+        remove_rule_group(&mut cfg, shortcut, 0, "copy");
+        assert_eq!(cfg.shortcuts[shortcut].rules[0].action, "copy");
+        assert!(cfg.action_groups.is_empty());
     }
 }

@@ -3,7 +3,7 @@
 //! `commands/window.rs`).
 
 use crate::constants::{
-    PROMPT_MARK, SEARCHER_MARK, TOOLBAR_ACTION_COUNT_MAX, TOOLBAR_ACTION_COUNT_MIN,
+    GROUP_MARK, PROMPT_MARK, SEARCHER_MARK, TOOLBAR_ACTION_COUNT_MAX, TOOLBAR_ACTION_COUNT_MIN,
     TOOLBAR_POSITION_OFFSET_MAX, TOOLBAR_POSITION_OFFSET_MIN,
 };
 use crate::gesture::Point;
@@ -60,6 +60,16 @@ pub fn toolbar_label(rule: &Rule) -> String {
     }
 }
 
+/// Display label for a rule, resolving `group-<id>` to its configured name.
+pub fn toolbar_label_for(config: &ConfigFile, rule: &Rule) -> String {
+    if let Some(id) = rule.action.strip_prefix(GROUP_MARK) {
+        if let Some(group) = config.action_groups.iter().find(|g| g.id == id) {
+            return group.name.clone();
+        }
+    }
+    toolbar_label(rule)
+}
+
 /// One button in the toolbar.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolbarEntry {
@@ -74,9 +84,18 @@ impl ToolbarEntry {
     }
 }
 
-/// Explicit rule icons override the icon of the AI template they invoke.
+/// Explicit rule icons override the icon of the AI template or action group
+/// they invoke.
 pub fn configured_rule_icon<'a>(config: &'a ConfigFile, rule: &'a Rule) -> Option<&'a str> {
     rule.icon.as_deref().or_else(|| {
+        if let Some(id) = rule.action.strip_prefix(GROUP_MARK) {
+            return config
+                .action_groups
+                .iter()
+                .find(|group| group.id == id)?
+                .icon
+                .as_deref();
+        }
         let id = rule.action.strip_prefix(PROMPT_MARK)?;
         config
             .prompts
@@ -85,6 +104,39 @@ pub fn configured_rule_icon<'a>(config: &'a ConfigFile, rule: &'a Rule) -> Optio
             .icon
             .as_deref()
     })
+}
+
+/// Build the secondary-page entries for an action group. Each item carries
+/// its own output settings into a temporary `Rule`; no group-level output
+/// policy is applied.
+pub fn group_actions(config: &ConfigFile, group_id: &str) -> Vec<ToolbarEntry> {
+    let Some(group) = config
+        .action_groups
+        .iter()
+        .find(|group| group.id == group_id)
+    else {
+        return Vec::new();
+    };
+    group
+        .actions
+        .iter()
+        .map(|item| {
+            let rule = Rule {
+                action: item.action.clone(),
+                output_mode: item.output_mode,
+                clipboard: item.clipboard,
+                preview: item.preview,
+                history: item.history,
+                icon: item.icon.clone(),
+                ..Default::default()
+            };
+            let label = item
+                .label
+                .clone()
+                .unwrap_or_else(|| toolbar_label_for(config, &rule));
+            ToolbarEntry { rule, label }
+        })
+        .collect()
 }
 
 /// Why no toolbar/action was produced for a delivered selection.
@@ -191,7 +243,7 @@ pub fn plan_delivery_with_extra(
                     let label = if crate::extensions::is_action(&rule.action) {
                         support.extension_action_name(&rule.action)
                     } else {
-                        Some(toolbar_label(&rule))
+                        Some(toolbar_label_for(config, &rule))
                     }?;
                     Some(ToolbarEntry { rule, label })
                 })
@@ -210,13 +262,17 @@ pub fn plan_delivery_with_extra(
         ExecutionMode::Quiet => {
             let eligible;
             let rules = if group.rules.iter().any(|rule| {
-                rule.action == "go_to_location" || rule.action == "extension-editor-jump"
+                rule.action == "go_to_location"
+                    || rule.action == "extension-editor-jump"
+                    || rule.action.starts_with(GROUP_MARK)
             }) {
                 eligible = group
                     .rules
                     .iter()
                     .filter(|rule| {
-                        rule.action != "go_to_location" && rule.action != "extension-editor-jump"
+                        rule.action != "go_to_location"
+                            && rule.action != "extension-editor-jump"
+                            && !rule.action.starts_with(GROUP_MARK)
                     })
                     .cloned()
                     .collect::<Vec<_>>();
@@ -834,5 +890,84 @@ mod tests {
             DeliveryPlan::Quiet { rule, .. } => assert_eq!(rule.action, "copy"),
             other => panic!("expected quiet copy, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn action_group_delivery_resolves_label_icon_and_independent_item_outputs() {
+        use crate::model::{ActionGroup, GroupAction, OutputMode};
+        let mut config = config_with_rules(
+            ExecutionMode::Toolbar,
+            vec![rule("r1", "", "group-code"), rule("r2", "", "group-code")],
+        );
+        config.action_groups.push(ActionGroup {
+            id: "code".into(),
+            name: "代码处理组".into(),
+            icon: Some("code".into()),
+            actions: vec![
+                GroupAction {
+                    action: "trim".into(),
+                    clipboard: Some(true),
+                    ..Default::default()
+                },
+                GroupAction {
+                    action: "snake_case".into(),
+                    output_mode: Some(OutputMode::Popup),
+                    clipboard: Some(true),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let DeliveryPlan::Toolbar {
+            entries, overflow, ..
+        } = plan_delivery(
+            &config,
+            "MouseClick+MouseMove",
+            "text",
+            "",
+            &StaticSupport::default(),
+        )
+        else {
+            panic!("expected a toolbar plan");
+        };
+        // Two rules referencing the same group collapse into one button.
+        assert_eq!(entries.len(), 1);
+        assert!(overflow.is_empty());
+        assert_eq!(entries[0].label, "代码处理组");
+        assert_eq!(entries[0].rule.icon.as_deref(), Some("code"));
+
+        let members = group_actions(&config, "code");
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].label, "去除首尾空白");
+        assert_eq!(members[0].rule.clipboard, Some(true));
+        assert_eq!(members[0].rule.output_mode, None);
+        assert_eq!(members[1].label, "下划线命名");
+        assert_eq!(members[1].rule.output_mode, Some(OutputMode::Popup));
+        assert_eq!(members[1].rule.clipboard, Some(true));
+        assert!(group_actions(&config, "missing").is_empty());
+    }
+
+    #[test]
+    fn quiet_mode_skips_action_group_rules() {
+        let mut config =
+            config_with_rules(ExecutionMode::Quiet, vec![rule("r1", "", "group-code")]);
+        config.action_groups.push(crate::model::ActionGroup {
+            id: "code".into(),
+            name: "代码处理组".into(),
+            actions: vec![crate::model::GroupAction {
+                action: "trim".into(),
+                clipboard: Some(true),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let plan = plan_delivery(
+            &config,
+            "MouseClick+MouseMove",
+            "text",
+            "",
+            &StaticSupport::default(),
+        );
+        assert_eq!(plan, DeliveryPlan::Skip(DeliverySkip::NoMatchingRule));
     }
 }

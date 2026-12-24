@@ -3,15 +3,16 @@
 //! own identifier; it never reads or rewrites the original/Lite `.settings.dat`.
 
 use crate::constants::{
-    validate_icon_id, LLM_PROVIDERS, MODEL_MARK, POPUP_CORNER_RADIUS_MAX, POPUP_CORNER_RADIUS_MIN,
+    validate_icon_id, ACTION_GROUP_MAX, ACTION_GROUP_NAME_MAX, GROUP_ACTIONS_MAX, GROUP_MARK,
+    LLM_PROVIDERS, MODEL_MARK, POPUP_CORNER_RADIUS_MAX, POPUP_CORNER_RADIUS_MIN,
     POPUP_FONT_SIZE_MAX, POPUP_FONT_SIZE_MIN, POPUP_OPACITY_MAX, POPUP_OPACITY_MIN, PREDICATE_MARK,
-    PROMPT_MARK, REGEXP_MARK, SCRIPT_MARK, SEARCHER_MARK, SETTINGS_CORNER_RADIUS_MAX,
-    SETTINGS_CORNER_RADIUS_MIN, TOOLBAR_ACTION_COUNT_MAX, TOOLBAR_ACTION_COUNT_MIN,
-    TOOLBAR_ANIMATION_DURATION_MAX, TOOLBAR_ANIMATION_DURATION_MIN, TOOLBAR_AUTO_HIDE_DELAY_MAX,
-    TOOLBAR_AUTO_HIDE_DELAY_MIN, TOOLBAR_CORNER_RADIUS_MAX, TOOLBAR_CORNER_RADIUS_MIN,
-    TOOLBAR_OPACITY_MAX, TOOLBAR_OPACITY_MIN, TOOLBAR_POSITION_OFFSET_MAX,
-    TOOLBAR_POSITION_OFFSET_MIN, TOOLBAR_SCALE_MAX, TOOLBAR_SCALE_MIN, UNIFIED_CORNER_RADIUS_MAX,
-    UNIFIED_CORNER_RADIUS_MIN,
+    PROMPT_MARK, REGEXP_MARK, SCRIPT_MARK, SEARCHER_BROWSER_MAX, SEARCHER_MARK,
+    SETTINGS_CORNER_RADIUS_MAX, SETTINGS_CORNER_RADIUS_MIN, TOOLBAR_ACTION_COUNT_MAX,
+    TOOLBAR_ACTION_COUNT_MIN, TOOLBAR_ANIMATION_DURATION_MAX, TOOLBAR_ANIMATION_DURATION_MIN,
+    TOOLBAR_AUTO_HIDE_DELAY_MAX, TOOLBAR_AUTO_HIDE_DELAY_MIN, TOOLBAR_CORNER_RADIUS_MAX,
+    TOOLBAR_CORNER_RADIUS_MIN, TOOLBAR_OPACITY_MAX, TOOLBAR_OPACITY_MIN,
+    TOOLBAR_POSITION_OFFSET_MAX, TOOLBAR_POSITION_OFFSET_MIN, TOOLBAR_SCALE_MAX, TOOLBAR_SCALE_MIN,
+    UNIFIED_CORNER_RADIUS_MAX, UNIFIED_CORNER_RADIUS_MIN,
 };
 use crate::matcher::{builtin_case, natural_prompt_value, PROGRAMMING_CASES};
 use crate::model::{ConfigFile, NATURAL_CASES};
@@ -110,6 +111,15 @@ fn action_is_known(config: &ConfigFile, action: &str) -> Result<(), String> {
     {
         return Ok(());
     }
+    if let Some(id) = action.strip_prefix(GROUP_MARK) {
+        return if id.is_empty() {
+            Err("action group reference is empty".into())
+        } else if config.action_groups.iter().any(|group| group.id == id) {
+            Ok(())
+        } else {
+            Err(format!("action group '{id}' is not defined"))
+        };
+    }
     if let Some(id) = action.strip_prefix(SCRIPT_MARK) {
         return if config.scripts.iter().any(|s| s.id == id) {
             Ok(())
@@ -134,6 +144,81 @@ fn action_is_known(config: &ConfigFile, action: &str) -> Result<(), String> {
     Err(format!("unknown action '{action}'"))
 }
 
+fn validate_action_groups(config: &ConfigFile, issues: &mut Vec<ValidationIssue>) {
+    if config.action_groups.len() > ACTION_GROUP_MAX {
+        issues.push(ValidationIssue::new(
+            "actionGroups",
+            format!("at most {ACTION_GROUP_MAX} action groups are allowed"),
+        ));
+    }
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for (index, group) in config.action_groups.iter().enumerate() {
+        let base = format!("actionGroups[{index}]");
+        if group.id.is_empty() {
+            issues.push(ValidationIssue::new(
+                format!("{base}.id"),
+                "action group id is empty".to_string(),
+            ));
+        } else if !seen_ids.insert(group.id.as_str()) {
+            issues.push(ValidationIssue::new(
+                format!("{base}.id"),
+                format!("duplicate action group id '{}'", group.id),
+            ));
+        }
+        let name_len = group.name.chars().count();
+        if name_len == 0 || name_len > ACTION_GROUP_NAME_MAX {
+            issues.push(ValidationIssue::new(
+                format!("{base}.name"),
+                format!("name must be 1..={ACTION_GROUP_NAME_MAX} characters"),
+            ));
+        }
+        if let Some(icon) = group.icon.as_deref() {
+            if let Err(message) = validate_icon_id(icon) {
+                issues.push(ValidationIssue::new(format!("{base}.icon"), message));
+            }
+        }
+        if group.actions.is_empty() || group.actions.len() > GROUP_ACTIONS_MAX {
+            issues.push(ValidationIssue::new(
+                format!("{base}.actions"),
+                format!("action group must contain 1..={GROUP_ACTIONS_MAX} actions"),
+            ));
+        }
+        let mut seen_actions = std::collections::BTreeSet::new();
+        for (ai, item) in group.actions.iter().enumerate() {
+            let item_base = format!("{base}.actions[{ai}]");
+            if item.action.starts_with(GROUP_MARK) {
+                issues.push(ValidationIssue::new(
+                    format!("{item_base}.action"),
+                    "nested action groups are not allowed".to_string(),
+                ));
+            } else if let Err(message) = action_is_known(config, &item.action) {
+                issues.push(ValidationIssue::new(format!("{item_base}.action"), message));
+            }
+            if !item.action.is_empty() && !seen_actions.insert(item.action.as_str()) {
+                issues.push(ValidationIssue::new(
+                    format!("{item_base}.action"),
+                    format!("duplicate action '{}' in group", item.action),
+                ));
+            }
+            if let Some(icon) = item.icon.as_deref() {
+                if let Err(message) = validate_icon_id(icon) {
+                    issues.push(ValidationIssue::new(format!("{item_base}.icon"), message));
+                }
+            }
+            if item
+                .label
+                .as_deref()
+                .is_some_and(|label| label.chars().count() > ACTION_GROUP_NAME_MAX)
+            {
+                issues.push(ValidationIssue::new(
+                    format!("{item_base}.label"),
+                    format!("label exceeds {ACTION_GROUP_NAME_MAX} characters"),
+                ));
+            }
+        }
+    }
+}
+
 /// Validate a complete configuration and report every problem instead of
 /// silently dropping rules.
 pub fn validate_config(config: &ConfigFile) -> Vec<ValidationIssue> {
@@ -147,6 +232,8 @@ pub fn validate_config(config: &ConfigFile) -> Vec<ValidationIssue> {
             ),
         ));
     }
+
+    validate_action_groups(config, &mut issues);
 
     for (shortcut, section) in &config.shortcuts {
         if let Err(message) = action_is_known(config, "") {
@@ -233,6 +320,19 @@ pub fn validate_config(config: &ConfigFile) -> Vec<ValidationIssue> {
                 format!("searchers[{index}].url"),
                 "search URL template is empty".to_string(),
             ));
+        }
+        if let Some(browser) = searcher.browser.as_deref() {
+            if browser.trim().len() > SEARCHER_BROWSER_MAX {
+                issues.push(ValidationIssue::new(
+                    format!("searchers[{index}].browser"),
+                    format!("browser exceeds {SEARCHER_BROWSER_MAX} characters"),
+                ));
+            } else if browser.chars().any(|c| c.is_control()) {
+                issues.push(ValidationIssue::new(
+                    format!("searchers[{index}].browser"),
+                    "browser contains invalid control characters".to_string(),
+                ));
+            }
         }
     }
 
@@ -846,6 +946,26 @@ mod tests {
     }
 
     #[test]
+    fn searcher_browser_validation_rejects_overlong_and_control_values() {
+        let mut config = default_config();
+        config.searchers.push(crate::model::Searcher {
+            id: "web".into(),
+            url: "https://example.com/?q={{selection}}".into(),
+            browser: Some("msedge".into()),
+            ..Default::default()
+        });
+        assert!(validate_config(&config).is_empty());
+        config.searchers[0].browser = Some("a".repeat(SEARCHER_BROWSER_MAX + 1));
+        assert!(validate_config(&config)
+            .iter()
+            .any(|issue| issue.path == "searchers[0].browser"));
+        config.searchers[0].browser = Some("chrome\n".into());
+        assert!(validate_config(&config)
+            .iter()
+            .any(|issue| issue.path == "searchers[0].browser"));
+    }
+
+    #[test]
     fn empty_provider_and_model_are_reported_but_custom_provider_allowed() {
         let mut config = default_config();
         config.prompts.push(Prompt {
@@ -986,5 +1106,68 @@ mod tests {
             "regexp-代码位置（文件:行[:列]）".into();
         migrate_legacy_editor_preset(&mut config);
         assert_eq!(config.regexps.len(), 1);
+    }
+
+    #[test]
+    fn action_group_validation_catches_broken_references_and_nesting() {
+        use crate::model::{ActionGroup, GroupAction};
+        let mut config = default_config();
+        config.shortcuts.insert(
+            "MouseClick+MouseMove".into(),
+            Shortcut {
+                rules: vec![Rule {
+                    action: "group-code".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        // Missing group definition.
+        assert!(validate_config(&config)
+            .iter()
+            .any(|issue| issue.path == "shortcuts.MouseClick+MouseMove.rules[0].action"));
+        config.action_groups.push(ActionGroup {
+            id: "code".into(),
+            name: "代码处理组".into(),
+            actions: vec![GroupAction {
+                action: "trim".into(),
+                clipboard: Some(true),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(validate_config(&config).is_empty());
+
+        // Duplicate id, empty name, nested group, unknown action, duplicate member.
+        config.action_groups.push(ActionGroup {
+            id: "code".into(),
+            name: String::new(),
+            actions: vec![
+                GroupAction {
+                    action: "group-code".into(),
+                    ..Default::default()
+                },
+                GroupAction {
+                    action: "trim".into(),
+                    ..Default::default()
+                },
+                GroupAction {
+                    action: "trim".into(),
+                    ..Default::default()
+                },
+                GroupAction {
+                    action: "nope".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let issues = validate_config(&config);
+        let paths: Vec<&str> = issues.iter().map(|i| i.path.as_str()).collect();
+        assert!(paths.contains(&"actionGroups[1].id"));
+        assert!(paths.contains(&"actionGroups[1].name"));
+        assert!(paths.contains(&"actionGroups[1].actions[0].action"));
+        assert!(paths.contains(&"actionGroups[1].actions[2].action"));
+        assert!(paths.contains(&"actionGroups[1].actions[3].action"));
     }
 }

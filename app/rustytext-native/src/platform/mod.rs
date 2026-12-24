@@ -9,6 +9,7 @@
 //! No selected text or clipboard content is ever logged. Errors are exposed as
 //! a stable [`SelectionErrorKind`] code plus a non-sensitive detail string.
 
+pub mod browser;
 pub mod clipboard;
 pub mod session;
 pub mod uia;
@@ -255,6 +256,22 @@ pub fn open_target(target: &str) -> bool {
     }
 }
 
+/// Opens a URL in a specific browser, falling back to the system default when
+/// `browser` is empty.
+pub fn open_target_in_browser(
+    target: &str,
+    browser: &str,
+) -> std::result::Result<(), browser::BrowserOpenError> {
+    if browser.trim().is_empty() {
+        return if open_target(target) {
+            Ok(())
+        } else {
+            Err(browser::BrowserOpenError::LaunchFailed)
+        };
+    }
+    browser::open_target_in_browser(target, browser)
+}
+
 /// Current physical cursor position (used as the anchor for keyboard
 /// shortcut triggered selections where there is no mouse release point).
 pub fn cursor_pos() -> Option<rustytext_core::gesture::Point> {
@@ -310,6 +327,18 @@ pub fn focus_window(hwnd: isize) -> bool {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+/// Hands focus back to the source window (when known) and pastes the clipboard
+/// over its current selection. Used by the "直接替换" output mode after the
+/// result text has been written to the clipboard.
+pub fn paste_into_window(source_window: Option<isize>) -> std::result::Result<(), &'static str> {
+    if let Some(hwnd) = source_window.filter(|window| *window != 0) {
+        if !focus_window(hwnd) {
+            return Err("focus_failed");
+        }
+    }
+    clipboard::send_paste_keys().map_err(|_| "paste_failed")
 }
 
 /// Returns the process's resident working-set pages to the OS. Called after

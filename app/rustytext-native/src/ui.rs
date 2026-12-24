@@ -39,10 +39,10 @@ use self::updates::{UpdateCheck, RELEASES_URL, REPOSITORY_URL};
 use rustytext_core::ai::{is_builtin_service, resolve_provider, ProviderError, BUILTIN_SERVICES};
 use rustytext_core::config::{export_config_json, validate_config, ValidationIssue};
 use rustytext_core::constants::{
-    POPUP_CORNER_RADIUS_MAX, POPUP_OPACITY_MAX, POPUP_OPACITY_MIN, SETTINGS_CORNER_RADIUS_MAX,
-    SETTINGS_CORNER_RADIUS_MIN, TOOLBAR_CORNER_RADIUS_MAX, TOOLBAR_OPACITY_MAX,
-    TOOLBAR_OPACITY_MIN, TOOLBAR_SCALE_MAX, TOOLBAR_SCALE_MIN, UNIFIED_CORNER_RADIUS_MAX,
-    UNIFIED_CORNER_RADIUS_MIN,
+    POPUP_CORNER_RADIUS_MAX, POPUP_OPACITY_MAX, POPUP_OPACITY_MIN, SEARCHER_BROWSERS,
+    SETTINGS_CORNER_RADIUS_MAX, SETTINGS_CORNER_RADIUS_MIN, TOOLBAR_CORNER_RADIUS_MAX,
+    TOOLBAR_OPACITY_MAX, TOOLBAR_OPACITY_MIN, TOOLBAR_SCALE_MAX, TOOLBAR_SCALE_MIN,
+    UNIFIED_CORNER_RADIUS_MAX, UNIFIED_CORNER_RADIUS_MIN,
 };
 use rustytext_core::import::{import_detailed, DetailedImportReport, ImportStatus};
 use rustytext_core::model::{
@@ -199,6 +199,8 @@ struct SettingsView {
     catalog_request_id: u64,
     custom_editor: Option<(Tab, usize)>,
     custom_list_scroll: ScrollHandle,
+    /// Open browser dropdown for one web search item (`searcher` tab index).
+    searcher_browser_picker: Option<usize>,
     prompt_picker: Option<PromptPicker>,
     prompt_model_filter: Entity<InputState>,
     prompt_model_page: usize,
@@ -212,6 +214,11 @@ struct SettingsView {
     history: Option<Arc<crate::history::HistoryHandle>>,
     /// Open inline picker for one rule cell: `(shortcut, rule index, kind)`.
     picker: Option<(String, usize, PickerKind)>,
+    /// Rollback info for the rule currently editing an action group.
+    group_composer: Option<GroupComposer>,
+    /// Last confirmed name per action group, used by the name row's
+    /// confirm/cancel buttons to restore a previous name.
+    group_saved_names: HashMap<String, String>,
     /// Open inline icon picker for one rule: `(shortcut, rule index)`.
     icon_picker: Option<(String, usize)>,
     /// Shortcuts whose recognition and action section is collapsed in this window.
@@ -384,6 +391,12 @@ impl PickerKind {
     }
 }
 
+/// Rollback state for the action group being composed inline.
+#[derive(Clone, Debug)]
+struct GroupComposer {
+    prev_action: String,
+}
+
 impl SettingsView {
     fn new(init: SettingsInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
         palette::install_kit_dark_palette(cx);
@@ -413,6 +426,7 @@ impl SettingsView {
             catalog_request_id: 0,
             custom_editor: None,
             custom_list_scroll: ScrollHandle::new(),
+            searcher_browser_picker: None,
             prompt_picker: None,
             prompt_model_filter: cx
                 .new(|cx| InputState::new(window, cx).placeholder("搜索模型 ID")),
@@ -426,6 +440,8 @@ impl SettingsView {
             prompt_sliders: HashMap::new(),
             history: init.history,
             picker: None,
+            group_composer: None,
+            group_saved_names: HashMap::new(),
             icon_picker: None,
             collapsed_shortcut_rules: HashSet::new(),
             expanded: BTreeMap::new(),
@@ -565,6 +581,11 @@ impl SettingsView {
                     .masked(spec.masked)
             });
             let key = spec.key.clone();
+            let browser_index = (spec.key.starts_with("searcher:")
+                && spec.key.ends_with(":browser"))
+            .then(|| spec.key.split(':').nth(1))
+            .flatten()
+            .and_then(|index| index.parse::<usize>().ok());
             let sub = cx.subscribe(
                 &entity,
                 move |this: &mut Self,
@@ -574,6 +595,11 @@ impl SettingsView {
                     if matches!(event, InputEvent::Change) {
                         let value = entity.read(cx).unmask_value().to_string();
                         this.on_field_change(&key, value, cx);
+                    } else if matches!(event, InputEvent::Focus) {
+                        if let Some(index) = browser_index {
+                            this.searcher_browser_picker = Some(index);
+                            cx.notify();
+                        }
                     }
                 },
             );
@@ -731,9 +757,11 @@ impl SettingsView {
     }
 
     fn rebuild_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rollback_group_if_invalid(window, cx);
         self.collapsed_shortcut_rules
             .retain(|name| self.draft.shortcuts.contains_key(name));
         self.prompt_picker = None;
+        self.searcher_browser_picker = None;
         self.build_inputs(window, cx);
         cx.notify();
     }
@@ -942,6 +970,7 @@ impl SettingsView {
 
     fn reset_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.draft = self.saved.clone();
+        self.group_saved_names.clear();
         self.apply_appearance(window, cx);
         self.service_catalogs.clear();
         self.custom_editor = None;
@@ -3017,7 +3046,7 @@ impl SettingsView {
                 value,
                 open,
                 true,
-                move |this, cx| {
+                move |this, _, cx| {
                     this.appearance_picker = if this.appearance_picker == Some(kind) {
                         None
                     } else {
@@ -3661,7 +3690,8 @@ impl SettingsView {
     ) -> AnyElement {
         let palette = self.palette;
         let case_label = case_display(&self.draft, &rule.case);
-        let action_label = action_display(&rule.action);
+        let action_label = settings_model::group_display(&self.draft, &rule.action)
+            .unwrap_or_else(|| action_display(&rule.action));
         let picker_open = self
             .picker
             .as_ref()
@@ -3726,8 +3756,8 @@ impl SettingsView {
                             ))
                             .on_click(cx.listener({
                                 let name = name.to_string();
-                                move |this, _, _, cx| {
-                                    this.toggle_icon_picker(&name, ri, cx);
+                                move |this, _, window, cx| {
+                                    this.toggle_icon_picker(&name, ri, window, cx);
                                 }
                             })),
                     )
@@ -3738,8 +3768,8 @@ impl SettingsView {
                         false,
                         {
                             let name = name.to_string();
-                            move |this: &mut Self, cx: &mut Context<Self>| {
-                                this.toggle_picker(&name, ri, PickerKind::Case, cx);
+                            move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                                this.toggle_picker(&name, ri, PickerKind::Case, window, cx);
                             }
                         },
                         cx,
@@ -3752,23 +3782,56 @@ impl SettingsView {
                         false,
                         {
                             let name = name.to_string();
-                            move |this: &mut Self, cx: &mut Context<Self>| {
-                                this.toggle_picker(&name, ri, PickerKind::Action, cx);
+                            move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                                this.toggle_picker(&name, ri, PickerKind::Action, window, cx);
                             }
                         },
                         cx,
                     )))
                     .child(
                         div()
+                            .ml_auto()
                             .flex()
                             .flex_row()
                             .gap_1()
+                            .when(!settings_model::action_is_group(&rule.action), |el| {
+                                el.child(
+                                    output_mode_button(
+                                        palette,
+                                        format!("rule-output-{si}-{ri}"),
+                                        &rule.action,
+                                        settings_model::rule_output(rule),
+                                    )
+                                    .on_click(cx.listener({
+                                        let name = name.to_string();
+                                        move |this, _, _, cx| {
+                                            this.mutate_rule(&name, ri, cycle_rule_output);
+                                            cx.notify();
+                                        }
+                                    })),
+                                )
+                            })
+                            .when(settings_model::action_is_group(&rule.action), |el| {
+                                el.child(
+                                    group_output_placeholder(
+                                        palette,
+                                        format!("rule-group-output-{si}-{ri}"),
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.banner =
+                                                Some(Banner::ok("需在动作组中具体设置输出方式"));
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            })
                             .child(
-                                icon_button(
+                                icon_button_labeled(
                                     palette,
                                     format!("rule-up-{si}-{ri}"),
                                     AppIcon::ArrowUp,
-                                    false,
+                                    "上移规则",
                                 )
                                 .on_click(cx.listener({
                                     let name = name.to_string();
@@ -3780,11 +3843,11 @@ impl SettingsView {
                                 })),
                             )
                             .child(
-                                icon_button(
+                                icon_button_labeled(
                                     palette,
                                     format!("rule-down-{si}-{ri}"),
                                     AppIcon::ArrowDown,
-                                    false,
+                                    "下移规则",
                                 )
                                 .on_click(cx.listener({
                                     let name = name.to_string();
@@ -3796,30 +3859,37 @@ impl SettingsView {
                                 })),
                             )
                             .child(
-                                button_with_icon(
+                                icon_button_labeled(
                                     palette,
                                     format!("rule-expand-{si}-{ri}"),
                                     expand_icon,
-                                    if expanded { "收起" } else { "更多" },
-                                    false,
+                                    if expanded {
+                                        "收起规则详情"
+                                    } else {
+                                        "展开规则详情"
+                                    },
                                 )
                                 .on_click(cx.listener({
                                     let name = name.to_string();
-                                    move |this, _, _, cx| {
+                                    move |this, _, window, cx| {
                                         let key = (name.clone(), ri);
                                         let current = *this.expanded.get(&key).unwrap_or(&false);
+                                        if !current {
+                                            this.rollback_group_if_invalid(window, cx);
+                                            this.picker = None;
+                                            this.icon_picker = None;
+                                        }
                                         this.expanded.insert(key, !current);
                                         cx.notify();
                                     }
                                 })),
                             )
                             .child(
-                                button_with_icon(
+                                icon_button_labeled(
                                     palette,
                                     format!("rule-remove-{si}-{ri}"),
                                     AppIcon::Trash,
-                                    "删除",
-                                    false,
+                                    "删除规则",
                                 )
                                 .on_click(cx.listener({
                                     let name = name.to_string();
@@ -3870,115 +3940,84 @@ impl SettingsView {
                                 .child(self.field_block(&format!("rule:{si}:{ri}:action"))),
                         ),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            button(
-                                palette,
-                                format!("rule-display-{si}-{ri}"),
-                                format!(
-                                    "显示：{}",
-                                    match rule.display_mode {
-                                        None => "默认",
-                                        Some(rustytext_core::model::DisplayMode::Icon) => "图标",
-                                        Some(rustytext_core::model::DisplayMode::Label) => "文字",
-                                        Some(rustytext_core::model::DisplayMode::Both) => {
-                                            "图标+文字"
+                .when(!settings_model::action_is_group(&rule.action), |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                button(
+                                    palette,
+                                    format!("rule-display-{si}-{ri}"),
+                                    format!(
+                                        "显示：{}",
+                                        match rule.display_mode {
+                                            None => "默认",
+                                            Some(rustytext_core::model::DisplayMode::Icon) =>
+                                                "图标",
+                                            Some(rustytext_core::model::DisplayMode::Label) =>
+                                                "文字",
+                                            Some(rustytext_core::model::DisplayMode::Both) => {
+                                                "图标+文字"
+                                            }
                                         }
+                                    ),
+                                    false,
+                                )
+                                .on_click(cx.listener({
+                                    let name = name.to_string();
+                                    move |this, _, _, cx| {
+                                        this.mutate_rule(&name, ri, cycle_rule_display);
+                                        cx.notify();
                                     }
-                                ),
-                                false,
+                                })),
                             )
-                            .on_click(cx.listener({
-                                let name = name.to_string();
-                                move |this, _, _, cx| {
-                                    this.mutate_rule(&name, ri, cycle_rule_display);
-                                    cx.notify();
-                                }
-                            })),
-                        )
-                        .child(
-                            button(
-                                palette,
-                                format!("rule-output-{si}-{ri}"),
-                                format!(
-                                    "输出：{}",
-                                    match rule.output_mode {
-                                        None => "默认",
-                                        Some(rustytext_core::model::OutputMode::Popup) => {
-                                            "popup（结果弹窗）"
-                                        }
-                                        Some(rustytext_core::model::OutputMode::Replace) => {
-                                            "replace（暂不支持）"
-                                        }
+                            .child(
+                                button(
+                                    palette,
+                                    format!("rule-preview-{si}-{ri}"),
+                                    format!("preview：{}", rule_flag_label(rule.preview)),
+                                    false,
+                                )
+                                .on_click(cx.listener({
+                                    let name = name.to_string();
+                                    move |this, _, _, cx| {
+                                        this.mutate_rule(&name, ri, |rule| {
+                                            toggle_rule_flag(rule, "preview")
+                                        });
+                                        cx.notify();
                                     }
-                                ),
-                                false,
+                                })),
                             )
-                            .on_click(cx.listener({
-                                let name = name.to_string();
-                                move |this, _, _, cx| {
-                                    this.mutate_rule(&name, ri, cycle_rule_output);
-                                    cx.notify();
-                                }
-                            })),
-                        )
-                        .child(
-                            button(
-                                palette,
-                                format!("rule-preview-{si}-{ri}"),
-                                format!("preview：{}", rule_flag_label(rule.preview)),
-                                false,
-                            )
-                            .on_click(cx.listener({
-                                let name = name.to_string();
-                                move |this, _, _, cx| {
-                                    this.mutate_rule(&name, ri, |rule| {
-                                        toggle_rule_flag(rule, "preview")
-                                    });
-                                    cx.notify();
-                                }
-                            })),
-                        )
-                        .child(
-                            button(
-                                palette,
-                                format!("rule-history-{si}-{ri}"),
-                                format!("history：{}", rule_flag_label(rule.history)),
-                                false,
-                            )
-                            .on_click(cx.listener({
-                                let name = name.to_string();
-                                move |this, _, _, cx| {
-                                    this.mutate_rule(&name, ri, |rule| {
-                                        toggle_rule_flag(rule, "history")
-                                    });
-                                    cx.notify();
-                                }
-                            })),
-                        )
-                        .child(
-                            button(
-                                palette,
-                                format!("rule-clipboard-{si}-{ri}"),
-                                format!("clipboard：{}", rule_flag_label(rule.clipboard)),
-                                false,
-                            )
-                            .on_click(cx.listener({
-                                let name = name.to_string();
-                                move |this, _, _, cx| {
-                                    this.mutate_rule(&name, ri, |rule| {
-                                        toggle_rule_flag(rule, "clipboard")
-                                    });
-                                    cx.notify();
-                                }
-                            })),
-                        ),
-                )
+                            .child(
+                                button(
+                                    palette,
+                                    format!("rule-history-{si}-{ri}"),
+                                    format!("history：{}", rule_flag_label(rule.history)),
+                                    false,
+                                )
+                                .on_click(cx.listener({
+                                    let name = name.to_string();
+                                    move |this, _, _, cx| {
+                                        this.mutate_rule(&name, ri, |rule| {
+                                            toggle_rule_flag(rule, "history")
+                                        });
+                                        cx.notify();
+                                    }
+                                })),
+                            ),
+                    )
+                })
+                .when(settings_model::action_is_group(&rule.action), |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child("动作组：组内每项输出默认跟随动作，可在每项右侧切换"),
+                    )
+                })
                 .child(self.hint(CASE_HINTS))
                 .child(self.hint(ACTION_HINTS));
         }
@@ -3993,7 +4032,7 @@ impl SettingsView {
         label: String,
         open: bool,
         show_arrow: bool,
-        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = self.palette;
@@ -4020,7 +4059,7 @@ impl SettingsView {
             .when(show_arrow, |el| {
                 el.child(AppIcon::ArrowDown.svg(12.0, rgb(palette.muted)))
             })
-            .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)));
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)));
         let base = if open {
             base.bg(rgb(palette.accent_soft))
         } else {
@@ -4034,22 +4073,254 @@ impl SettingsView {
         name: &str,
         index: usize,
         kind: PickerKind,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let same = self
             .picker
             .as_ref()
             .is_some_and(|(n, i, k)| n == name && *i == index && *k == kind);
+        self.rollback_group_if_invalid(window, cx);
+        if !same {
+            // The recognition/action picker and the rule's "more" details
+            // share one inline area; opening either closes the other.
+            self.expanded.clear();
+        }
         self.picker = if same {
             None
         } else {
             Some((name.to_string(), index, kind))
         };
+        if !same && kind == PickerKind::Action {
+            if let Some(group_id) = settings_model::group_id_for_rule(&self.draft, name, index) {
+                let current_name = self
+                    .draft
+                    .action_groups
+                    .iter()
+                    .find(|group| group.id == group_id)
+                    .map(|group| group.name.clone())
+                    .unwrap_or_default();
+                self.group_saved_names
+                    .entry(group_id)
+                    .or_insert(current_name);
+            }
+        }
         self.icon_picker = None;
         cx.notify();
     }
 
-    fn toggle_icon_picker(&mut self, name: &str, index: usize, cx: &mut Context<Self>) {
+    fn shortcut_index(&self, name: &str) -> usize {
+        self.draft
+            .shortcuts
+            .keys()
+            .position(|key| key == name)
+            .unwrap_or(0)
+    }
+
+    fn group_name_key(&self, name: &str, index: usize) -> String {
+        format!("rule:{}:{}:group_name", self.shortcut_index(name), index)
+    }
+
+    fn group_is_valid(&self, name: &str, index: usize) -> bool {
+        use rustytext_core::constants::{GROUP_ACTIONS_MAX, GROUP_MARK};
+        let Some(group_id) = settings_model::group_id_for_rule(&self.draft, name, index) else {
+            return false;
+        };
+        self.draft
+            .action_groups
+            .iter()
+            .find(|group| group.id == group_id)
+            .is_some_and(|group| {
+                !group.name.trim().is_empty()
+                    && !group.actions.is_empty()
+                    && group.actions.len() <= GROUP_ACTIONS_MAX
+            })
+            && self.draft.shortcuts.get(name).is_some_and(|section| {
+                section
+                    .rules
+                    .get(index)
+                    .is_some_and(|rule| rule.action == format!("{GROUP_MARK}{group_id}"))
+            })
+    }
+
+    /// Discard an incomplete action group and restore the rule's prior action.
+    fn rollback_group_if_invalid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(composer) = self.group_composer.clone() else {
+            return;
+        };
+        let Some((name, index, _)) = self.picker.clone() else {
+            return;
+        };
+        if self.group_is_valid(&name, index) {
+            return;
+        }
+        settings_model::remove_rule_group(&mut self.draft, &name, index, &composer.prev_action);
+        let key = self.group_name_key(&name, index);
+        if let Some(input) = self.inputs.get(&key) {
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        self.group_composer = None;
+        self.issues.clear();
+    }
+
+    fn toggle_group_mode(
+        &mut self,
+        name: &str,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let enabled = settings_model::group_id_for_rule(&self.draft, name, index);
+        if enabled.is_some() {
+            let prev = self
+                .group_composer
+                .as_ref()
+                .map(|composer| composer.prev_action.clone())
+                .unwrap_or_default();
+            settings_model::remove_rule_group(&mut self.draft, name, index, &prev);
+            let key = self.group_name_key(name, index);
+            if let Some(input) = self.inputs.get(&key) {
+                input.update(cx, |state, cx| state.set_value("", window, cx));
+            }
+            self.group_composer = None;
+        } else {
+            let rule_snapshot = self
+                .draft
+                .shortcuts
+                .get(name)
+                .and_then(|section| section.rules.get(index))
+                .map(|rule| (rule.action.clone(), rule.id.clone()))
+                .unwrap_or_default();
+            settings_model::ensure_rule_group(&mut self.draft, name, index);
+            let group_id =
+                settings_model::group_id_for_rule(&self.draft, name, index).unwrap_or_default();
+            self.group_saved_names.insert(group_id, String::new());
+            let new_id = self
+                .draft
+                .shortcuts
+                .get(name)
+                .and_then(|section| section.rules.get(index))
+                .map(|rule| rule.id.clone())
+                .unwrap_or_default();
+            if rule_snapshot.1.is_empty() && !new_id.is_empty() {
+                let id_key = format!("rule:{}:{}:id", self.shortcut_index(name), index);
+                if let Some(entity) = self.inputs.get(&id_key) {
+                    entity.update(cx, |state, cx| state.set_value(&new_id, window, cx));
+                }
+            }
+            self.group_composer = Some(GroupComposer {
+                prev_action: rule_snapshot.0,
+            });
+        }
+        self.issues.clear();
+        self.banner = None;
+        cx.notify();
+    }
+
+    fn toggle_group_chip(
+        &mut self,
+        name: &str,
+        index: usize,
+        action: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(group_id) = settings_model::group_id_for_rule(&self.draft, name, index) {
+            settings_model::toggle_group_action(&mut self.draft, &group_id, action);
+        }
+        self.issues.clear();
+        self.banner = None;
+        cx.notify();
+    }
+
+    fn finish_group(
+        &mut self,
+        name: &str,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group_id) = settings_model::group_id_for_rule(&self.draft, name, index) else {
+            return;
+        };
+        let current = self
+            .draft
+            .action_groups
+            .iter()
+            .find(|group| group.id == group_id)
+            .map(|group| group.name.trim().to_string())
+            .unwrap_or_default();
+        if current.is_empty() {
+            self.banner = Some(Banner::err("动作组名称不能为空"));
+            cx.notify();
+            return;
+        }
+        if let Some(group) = self
+            .draft
+            .action_groups
+            .iter_mut()
+            .find(|group| group.id == group_id)
+        {
+            group.name = current.clone();
+        }
+        let key = self.group_name_key(name, index);
+        if let Some(input) = self.inputs.get(&key) {
+            input.update(cx, |state, cx| state.set_value(&current, window, cx));
+        }
+        self.group_saved_names.insert(group_id, current);
+        self.field_errors.remove(&key);
+        self.banner = None;
+        self.issues.clear();
+        cx.notify();
+    }
+
+    /// Revert the action-group name to the last value confirmed with 完成.
+    fn cancel_group_name(
+        &mut self,
+        name: &str,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group_id) = settings_model::group_id_for_rule(&self.draft, name, index) else {
+            return;
+        };
+        let saved = self
+            .group_saved_names
+            .get(&group_id)
+            .cloned()
+            .or_else(|| {
+                self.draft
+                    .action_groups
+                    .iter()
+                    .find(|group| group.id == group_id)
+                    .map(|group| group.name.clone())
+            })
+            .unwrap_or_default();
+        if let Some(group) = self
+            .draft
+            .action_groups
+            .iter_mut()
+            .find(|group| group.id == group_id)
+        {
+            group.name = saved.clone();
+        }
+        let key = self.group_name_key(name, index);
+        if let Some(input) = self.inputs.get(&key) {
+            input.update(cx, |state, cx| state.set_value(&saved, window, cx));
+        }
+        self.field_errors.remove(&key);
+        self.banner = None;
+        self.issues.clear();
+        cx.notify();
+    }
+
+    fn toggle_icon_picker(
+        &mut self,
+        name: &str,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let same = self
             .icon_picker
             .as_ref()
@@ -4059,6 +4330,7 @@ impl SettingsView {
         } else {
             Some((name.to_string(), index))
         };
+        self.rollback_group_if_invalid(window, cx);
         self.picker = None;
         cx.notify();
     }
@@ -4214,6 +4486,236 @@ impl SettingsView {
         panel.into_any_element()
     }
 
+    /// Inline action-group composer above the action list.
+    fn group_composer_panel(&self, name: &str, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let palette = self.palette;
+        let group_id = settings_model::group_id_for_rule(&self.draft, name, index);
+        let enabled = group_id.is_some();
+        let group = group_id
+            .as_deref()
+            .and_then(|id| self.draft.action_groups.iter().find(|g| g.id == id));
+
+        let toggle = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                switch(palette, format!("group-switch-{name}-{index}"), enabled).on_click(
+                    cx.listener({
+                        let name = name.to_string();
+                        move |this, _, window, cx| this.toggle_group_mode(&name, index, window, cx)
+                    }),
+                ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.text))
+                    .child("动作组"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child("开启后可在下方多选动作，组内每项默认跟随动作输出"),
+            );
+
+        let name_key = self.group_name_key(name, index);
+        let mut card = div()
+            .w_full()
+            .p_3()
+            .rounded_md()
+            .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
+            .bg(rgb(palette.inset))
+            .border_1()
+            .border_color(inset_panel_border(Theme::global(cx), None))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(toggle);
+
+        if let (Some(group_id), Some(group)) = (group_id.as_deref(), group) {
+            let name_row = div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.text_soft))
+                        .child("动作组名称"),
+                )
+                .child(
+                    div()
+                        .w(px(260.0))
+                        .flex_shrink_0()
+                        .child(match self.inputs.get(&name_key) {
+                            Some(entity) => Input::new(entity).w_full().into_any_element(),
+                            None => div().text_sm().child("（字段未初始化）").into_any_element(),
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(palette.muted))
+                        .child(format!(
+                            "已选 {}/{}",
+                            group.actions.len(),
+                            rustytext_core::constants::GROUP_ACTIONS_MAX
+                        )),
+                )
+                .child(div().flex_1())
+                .child(
+                    button(
+                        palette,
+                        format!("group-finish-{name}-{index}"),
+                        "完成",
+                        true,
+                    )
+                    .on_click(cx.listener({
+                        let name = name.to_string();
+                        move |this, _, window, cx| this.finish_group(&name, index, window, cx)
+                    })),
+                )
+                .child(
+                    button(
+                        palette,
+                        format!("group-cancel-{name}-{index}"),
+                        "取消",
+                        false,
+                    )
+                    .on_click(cx.listener({
+                        let name = name.to_string();
+                        move |this, _, window, cx| this.cancel_group_name(&name, index, window, cx)
+                    })),
+                );
+            card = card.child(name_row).child(self.field_error(&name_key));
+
+            let mut selected = div().w_full().flex().flex_col().gap_1().child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.muted))
+                    .child("已选动作（顺序即二级页顺序）"),
+            );
+            for (ai, item) in group.actions.iter().enumerate() {
+                let item_label = action_choices(&self.draft)
+                    .into_iter()
+                    .find(|choice| choice.value == item.action)
+                    .map(|choice| settings_model::choice_caption(&choice))
+                    .unwrap_or_else(|| item.action.clone());
+                let output = settings_model::group_action_output(item);
+                let row = div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(format!("{:02}", ai + 1)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_sm()
+                            .text_color(rgb(palette.text_soft))
+                            .child(item_label),
+                    )
+                    .child(
+                        output_mode_button(
+                            palette,
+                            format!("group-output-{name}-{index}-{ai}"),
+                            &item.action,
+                            output,
+                        )
+                        .on_click(cx.listener({
+                            let group_id = group_id.to_string();
+                            move |this, _, _, cx| {
+                                settings_model::set_group_action_output(
+                                    &mut this.draft,
+                                    &group_id,
+                                    ai,
+                                    output.next(),
+                                );
+                                this.issues.clear();
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        icon_button_labeled(
+                            palette,
+                            format!("group-up-{name}-{index}-{ai}"),
+                            AppIcon::ArrowUp,
+                            "上移组内动作",
+                        )
+                        .on_click(cx.listener({
+                            let group_id = group_id.to_string();
+                            move |this, _, _, cx| {
+                                settings_model::move_group_action(
+                                    &mut this.draft,
+                                    &group_id,
+                                    ai,
+                                    -1,
+                                );
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        icon_button_labeled(
+                            palette,
+                            format!("group-down-{name}-{index}-{ai}"),
+                            AppIcon::ArrowDown,
+                            "下移组内动作",
+                        )
+                        .on_click(cx.listener({
+                            let group_id = group_id.to_string();
+                            move |this, _, _, cx| {
+                                settings_model::move_group_action(
+                                    &mut this.draft,
+                                    &group_id,
+                                    ai,
+                                    1,
+                                );
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        icon_button_labeled(
+                            palette,
+                            format!("group-remove-{name}-{index}-{ai}"),
+                            AppIcon::Trash,
+                            "移除组内动作",
+                        )
+                        .on_click(cx.listener({
+                            let group_id = group_id.to_string();
+                            move |this, _, _, cx| {
+                                settings_model::remove_group_action(&mut this.draft, &group_id, ai);
+                                this.issues.clear();
+                                cx.notify();
+                            }
+                        })),
+                    );
+                selected = selected.child(row);
+            }
+            card = card.child(selected);
+        }
+        card.into_any_element()
+    }
+
     /// Inline option list for one recognition/action cell.
     fn picker_panel(
         &self,
@@ -4226,6 +4728,27 @@ impl SettingsView {
         let choices: Vec<Choice> = match kind {
             PickerKind::Case => case_choices(&self.draft),
             PickerKind::Action => action_choices(&self.draft),
+        };
+        let group_mode = kind == PickerKind::Action
+            && self
+                .draft
+                .shortcuts
+                .get(name)
+                .and_then(|section| section.rules.get(index))
+                .is_some_and(|rule| settings_model::action_is_group(&rule.action));
+        let selected_actions: Vec<String> = if group_mode {
+            settings_model::group_id_for_rule(&self.draft, name, index)
+                .and_then(|id| self.draft.action_groups.iter().find(|group| group.id == id))
+                .map(|group| {
+                    group
+                        .actions
+                        .iter()
+                        .map(|item| item.action.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
         };
         let mut groups: Vec<(&'static str, Vec<Choice>)> = Vec::new();
         for choice in choices {
@@ -4246,6 +4769,9 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap_3();
+        if kind == PickerKind::Action {
+            panel = panel.child(self.group_composer_panel(name, index, cx));
+        }
 
         let kind_code = kind.code();
         for (group, items) in groups {
@@ -4290,7 +4816,11 @@ impl SettingsView {
                     div()
                         .text_xs()
                         .text_color(rgb(palette.muted))
-                        .child(format!("{} 项", items.len())),
+                        .child(if group_mode {
+                            format!("{} 项 · 已选 {}", items.len(), selected_actions.len())
+                        } else {
+                            format!("{} 项", items.len())
+                        }),
                 );
 
             let mut section = div().w_full().flex().flex_col().gap_2().child(header);
@@ -4299,6 +4829,12 @@ impl SettingsView {
                 for choice in items {
                     let value = choice.value.clone();
                     let label = settings_model::choice_caption(&choice);
+                    let selected = group_mode && selected_actions.contains(&value);
+                    let chip_label = if selected {
+                        format!("✓ {label}")
+                    } else {
+                        label
+                    };
                     chips = chips.child(
                         div()
                             .w(px(260.0))
@@ -4310,8 +4846,8 @@ impl SettingsView {
                                 button(
                                     palette,
                                     format!("pick-{name}-{index}-{value}"),
-                                    label,
-                                    false,
+                                    chip_label,
+                                    selected,
                                 )
                                 .w_full()
                                 .flex()
@@ -4320,13 +4856,17 @@ impl SettingsView {
                                 .on_click(cx.listener({
                                     let name = name.to_string();
                                     move |this, _, _, cx| {
-                                        this.mutate_rule(&name, index, |rule| match kind {
-                                            PickerKind::Case => rule.case = value.clone(),
-                                            PickerKind::Action => rule.action = value.clone(),
-                                        });
-                                        this.picker = None;
-                                        this.banner = None;
-                                        cx.notify();
+                                        if group_mode {
+                                            this.toggle_group_chip(&name, index, &value, cx);
+                                        } else {
+                                            this.mutate_rule(&name, index, |rule| match kind {
+                                                PickerKind::Case => rule.case = value.clone(),
+                                                PickerKind::Action => rule.action = value.clone(),
+                                            });
+                                            this.picker = None;
+                                            this.banner = None;
+                                            cx.notify();
+                                        }
                                     }
                                 })),
                             ),
@@ -4349,7 +4889,7 @@ impl SettingsView {
             Tab::Predicates => ("添加脚本", "脚本须定义 function matches(data)，data 含 selection 与 appId；返回 true 时命中。需要 Node.js 或 Deno。"),
             Tab::Prompts => ("添加 AI 对话", "提示词支持选区、剪贴板和时间变量，可按动作启用单向翻译或两种语言互译。"),
             Tab::Scripts => ("添加脚本", "脚本接收 data（selection / clipboard / datetime）。JavaScript 需返回字符串或 JSON 字符串；解释器路径可在配置 JSON 中指定。"),
-            Tab::Searchers => ("添加搜索", "URL 模板支持 {{selection}}、{{clipboard}}。多行模板会打开多个链接。"),
+            Tab::Searchers => ("添加搜索", "URL 模板支持 {{selection}}、{{clipboard}}。可指定浏览器，留空则使用默认浏览器；多行模板会打开多个链接。"),
             _ => unreachable!("not a custom definition tab"),
         };
         let ids: Vec<&str> = match tab {
@@ -4541,6 +5081,7 @@ impl SettingsView {
                 .child(toggle.on_click(cx.listener(move |this, _, _, cx| {
                     this.custom_editor = (!active).then_some((tab, index));
                     this.prompt_picker = None;
+                    this.searcher_browser_picker = None;
                     if active && tab == Tab::Prompts {
                         this.prompt_advanced = false;
                     }
@@ -4568,6 +5109,7 @@ impl SettingsView {
         self.capture = None;
         self.appearance_picker = None;
         self.prompt_picker = None;
+        self.searcher_browser_picker = None;
     }
 
     fn custom_editor_panel(&self, tab: Tab, index: usize, cx: &mut Context<Self>) -> Div {
@@ -4586,6 +5128,7 @@ impl SettingsView {
                 cx.listener(move |this, _, window, cx| {
                     remove_item(&mut this.draft, index);
                     this.custom_editor = None;
+                    this.searcher_browser_picker = None;
                     this.rebuild_inputs(window, cx);
                 }),
             ),
@@ -4629,7 +5172,11 @@ impl SettingsView {
         if tab == Tab::Prompts {
             return panel.gap_3().child(self.prompt_form(index, cx));
         }
-        let panel = panel.child(self.field_row(&field("id")));
+        let panel = if tab == Tab::Searchers {
+            panel.child(self.searcher_id_browser_row(index, cx))
+        } else {
+            panel.child(self.field_row(&field("id")))
+        };
         match tab {
             Tab::Models => panel
                 .child(self.field_row(&field("threshold")))
@@ -4661,6 +5208,201 @@ impl SettingsView {
             Tab::Searchers => panel.child(self.field_block(&field("url"))),
             _ => unreachable!(),
         }
+    }
+
+    /// Browser choices filtered by the current input, mirroring the reference
+    /// combobox: hide the list once an exact config value is entered.
+    fn browser_choices(query: &str) -> Vec<(&'static str, &'static str)> {
+        let input = query.trim().to_ascii_lowercase();
+        if SEARCHER_BROWSERS.iter().any(|(_, value)| *value == input) {
+            return Vec::new();
+        }
+        SEARCHER_BROWSERS
+            .iter()
+            .copied()
+            .filter(|(name, value)| {
+                input.is_empty()
+                    || name.to_ascii_lowercase().contains(&input)
+                    || value.contains(&input)
+            })
+            .collect()
+    }
+
+    /// ID and browser selector share one row in the web search editor.
+    fn searcher_id_browser_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let palette = self.palette;
+        let id_key = format!("searcher:{index}:id");
+        let browser_key = format!("searcher:{index}:browser");
+        let id_control = match self.inputs.get(&id_key) {
+            Some(entity) => div()
+                .w(px(176.0))
+                .flex_shrink_0()
+                .child(Input::new(entity).w_full())
+                .into_any_element(),
+            None => div().text_sm().child("（字段未初始化）").into_any_element(),
+        };
+        let control = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(id_control)
+            .child(self.searcher_browser_combobox(index, cx));
+        let mut col = div().w_full().flex().flex_col().gap_1().child(setting_row(
+            palette,
+            field_label(&id_key),
+            None,
+            control.into_any_element(),
+        ));
+        if self.searcher_browser_picker == Some(index) {
+            col = col.child(self.searcher_browser_options_panel(index, cx));
+        }
+        col.child(self.field_error(&id_key))
+            .child(self.field_error(&browser_key))
+            .into_any_element()
+    }
+
+    fn searcher_browser_combobox(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let palette = self.palette;
+        let key = format!("searcher:{index}:browser");
+        let open = self.searcher_browser_picker == Some(index);
+        let mut combo = div()
+            .w(px(232.0))
+            .h(px(32.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .rounded_md()
+            .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
+            .bg(rgb(palette.inset))
+            .border_1()
+            .border_color(if open {
+                rgb(palette.accent)
+            } else {
+                rgb(palette.border)
+            })
+            .child(AppIcon::Globe.svg(14.0, rgb(palette.muted)));
+        if let Some(entity) = self.inputs.get(&key) {
+            combo = combo.child(
+                Input::new(entity)
+                    .flex_1()
+                    .bordered(false)
+                    .focus_bordered(false),
+            );
+        }
+        combo
+            .child(
+                div()
+                    .id(format!("searcher-browser-toggle-{index}"))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.searcher_browser_picker =
+                            (this.searcher_browser_picker != Some(index)).then_some(index);
+                        cx.notify();
+                    }))
+                    .child(AppIcon::ChevronDown.svg(12.0, rgb(palette.muted))),
+            )
+            .into_any_element()
+    }
+
+    fn searcher_browser_options_panel(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let palette = self.palette;
+        let key = format!("searcher:{index}:browser");
+        let current = self
+            .inputs
+            .get(&key)
+            .map(|entity| entity.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        let mut list = div().w_full().flex().flex_col().gap_1().child(
+            div()
+                .id(format!("searcher-browser-default-{index}"))
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(palette.accent_soft)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_draft_field(
+                        &format!("searcher:{index}:browser"),
+                        String::new(),
+                        window,
+                        cx,
+                    );
+                    this.searcher_browser_picker = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(palette.text))
+                        .child("默认浏览器"),
+                )
+                .child(div().text_xs().text_color(rgb(palette.muted)).child("留空")),
+        );
+        for (name, value) in Self::browser_choices(&current) {
+            let selected = current.eq_ignore_ascii_case(value);
+            list = list.child(
+                div()
+                    .id(format!("searcher-browser-{index}-{value}"))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(selected, |el| el.bg(rgb(palette.accent_soft)))
+                    .hover(|style| style.bg(rgb(palette.accent_soft)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_draft_field(
+                            &format!("searcher:{index}:browser"),
+                            value.to_string(),
+                            window,
+                            cx,
+                        );
+                        this.searcher_browser_picker = None;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.text))
+                            .child(name),
+                    )
+                    .child(div().text_xs().text_color(rgb(palette.muted)).child(value)),
+            );
+        }
+        div()
+            .w_full()
+            .flex()
+            .justify_end()
+            .child(
+                div()
+                    .id(format!("searcher-browser-options-{index}"))
+                    .w(px(232.0))
+                    .max_h(px(240.0))
+                    .overflow_y_scroll()
+                    .p_1()
+                    .rounded_md()
+                    .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
+                    .bg(rgb(palette.surface))
+                    .border_1()
+                    .border_color(inset_panel_border(
+                        Theme::global(cx),
+                        Some(rgb(palette.border).into()),
+                    ))
+                    .child(list),
+            )
+            .into_any_element()
     }
 
     fn prompt_form(&self, index: usize, cx: &mut Context<Self>) -> Div {
@@ -6602,6 +7344,68 @@ fn button_with_icon_tinted(
         .child(label.into())
 }
 
+/// Compact square button showing only a vector icon, with a discoverable label.
+fn icon_button_labeled(
+    palette: Palette,
+    id: impl Into<ElementId>,
+    icon: AppIcon,
+    label: &'static str,
+) -> Button {
+    Button::new(id)
+        .ghost()
+        .size(px(32.0))
+        .px_0()
+        .tooltip(label)
+        .accessibility_label(label)
+        .child(icon.svg(17.0, rgb(palette.text)))
+}
+
+/// Leading icon for the unified output-mode button.
+fn output_mode_icon(output: settings_model::ActionOutput) -> AppIcon {
+    use settings_model::ActionOutput;
+    match output {
+        ActionOutput::Follow => AppIcon::Undo,
+        ActionOutput::Copy => AppIcon::Copy,
+        ActionOutput::Popup => AppIcon::Window,
+        ActionOutput::PopupCopy => AppIcon::More,
+        ActionOutput::Replace => AppIcon::ArrowRight,
+        ActionOutput::Silent => AppIcon::Close,
+    }
+}
+
+/// Output-mode switch shared by rule rows and action-group items. It renders
+/// only a vector icon; the current policy (including the action default while
+/// following) stays available through the hover tooltip and accessible name.
+fn output_mode_button(
+    palette: Palette,
+    id: impl Into<ElementId>,
+    action: &str,
+    output: settings_model::ActionOutput,
+) -> Button {
+    let label = settings_model::action_output_label(action, output);
+    Button::new(id)
+        .ghost()
+        .size(px(32.0))
+        .px_0()
+        .tooltip(SharedString::from(format!("输出方式：{label}")))
+        .accessibility_label(SharedString::from(format!("输出方式，当前：{label}")))
+        .child(output_mode_icon(output).svg(17.0, rgb(palette.text)))
+}
+
+/// Placeholder slot for action-group rules so their action row keeps the same
+/// alignment as regular rules. It does not switch output; hovering or clicking
+/// explains that output is configured per item inside the group.
+fn group_output_placeholder(palette: Palette, id: impl Into<ElementId>) -> Button {
+    const HINT: &str = "需在动作组中具体设置输出方式";
+    Button::new(id)
+        .ghost()
+        .size(px(32.0))
+        .px_0()
+        .tooltip(HINT)
+        .accessibility_label(HINT)
+        .child(AppIcon::Window.svg(17.0, rgb(palette.muted)))
+}
+
 /// Compact square button showing only a vector icon.
 fn icon_button(
     palette: Palette,
@@ -7229,6 +8033,50 @@ mod prompt_editor_tests {
             (0, 1, vec!["Model-16"])
         );
         assert_eq!(prompt_model_page(&models, "no result", 2), (0, 1, vec![]));
+    }
+
+    #[test]
+    fn browser_choices_filter_by_name_or_value() {
+        assert_eq!(
+            SettingsView::browser_choices(""),
+            vec![
+                ("Chrome", "chrome"),
+                ("Edge", "msedge"),
+                ("Firefox", "firefox"),
+                ("Opera", "opera"),
+                ("夸克", "quark"),
+                ("QQ浏览器", "qqbrowser"),
+                ("360安全浏览器", "360se"),
+                ("360极速浏览器", "360chrome"),
+                ("搜狗高速浏览器", "sogou"),
+                ("猎豹安全浏览器", "liebao"),
+                ("2345加速浏览器", "2345explorer"),
+                ("傲游浏览器", "maxthon"),
+            ]
+        );
+        assert_eq!(
+            SettingsView::browser_choices("edge"),
+            vec![("Edge", "msedge")]
+        );
+        assert_eq!(
+            SettingsView::browser_choices("fire"),
+            vec![("Firefox", "firefox")]
+        );
+        assert_eq!(
+            SettingsView::browser_choices("夸克"),
+            vec![("夸克", "quark")]
+        );
+        assert_eq!(
+            SettingsView::browser_choices("qq"),
+            vec![("QQ浏览器", "qqbrowser")]
+        );
+        assert_eq!(
+            SettingsView::browser_choices("360"),
+            vec![("360安全浏览器", "360se"), ("360极速浏览器", "360chrome")]
+        );
+        assert!(SettingsView::browser_choices("msedge").is_empty());
+        assert!(SettingsView::browser_choices("quark").is_empty());
+        assert!(SettingsView::browser_choices("unknown").is_empty());
     }
 }
 

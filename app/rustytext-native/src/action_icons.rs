@@ -241,8 +241,11 @@ impl ActionIcon {
 
 /// Default icon for a bound action identifier.
 pub fn icon_for_action(action: &str) -> ActionIcon {
-    use rustytext_core::constants::{PROMPT_MARK, SCRIPT_MARK, SEARCHER_MARK};
+    use rustytext_core::constants::{GROUP_MARK, PROMPT_MARK, SCRIPT_MARK, SEARCHER_MARK};
 
+    if action.starts_with(GROUP_MARK) {
+        return ActionIcon::More;
+    }
     if action.starts_with(PROMPT_MARK) {
         return ActionIcon::Ai;
     }

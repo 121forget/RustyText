@@ -31,6 +31,32 @@ pub const PREDICATE_MARK: &str = "predicate-";
 pub const SCRIPT_MARK: &str = "script-";
 pub const PROMPT_MARK: &str = "prompt-";
 pub const SEARCHER_MARK: &str = "searcher-";
+pub const GROUP_MARK: &str = "group-";
+
+/// Limits for user-defined action groups (a toolbar secondary page).
+pub const ACTION_GROUP_MAX: usize = 32;
+pub const GROUP_ACTIONS_MAX: usize = 16;
+pub const ACTION_GROUP_NAME_MAX: usize = 64;
+
+/// Browser choices offered for web search actions (display name, config value).
+/// Extends the reference app's Windows list with mainstream Chinese browsers.
+pub const SEARCHER_BROWSERS: [(&str, &str); 12] = [
+    ("Chrome", "chrome"),
+    ("Edge", "msedge"),
+    ("Firefox", "firefox"),
+    ("Opera", "opera"),
+    ("夸克", "quark"),
+    ("QQ浏览器", "qqbrowser"),
+    ("360安全浏览器", "360se"),
+    ("360极速浏览器", "360chrome"),
+    ("搜狗高速浏览器", "sogou"),
+    ("猎豹安全浏览器", "liebao"),
+    ("2345加速浏览器", "2345explorer"),
+    ("傲游浏览器", "maxthon"),
+];
+
+/// Maximum length of a searcher's browser identifier or executable path.
+pub const SEARCHER_BROWSER_MAX: usize = 128;
 
 pub const TOOLBAR_ACTION_COUNT_MIN: i64 = 0;
 pub const TOOLBAR_ACTION_COUNT_DEFAULT: i64 = 6;
