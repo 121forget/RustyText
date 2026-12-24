@@ -1,0 +1,103 @@
+<p align="center">
+  <img src="assets/readme/icon.png" alt="RustyText icon" width="120" height="120">
+</p>
+
+<h1 align="center">RustyText</h1>
+
+<p align="center"><b>Native Windows text-selection toolbar · Lightweight · Low memory</b></p>
+
+<p align="center">
+  <a href="https://github.com/121forget/RustyText/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/121forget/RustyText?style=flat-square&label=Release"></a>
+  <a href="https://github.com/121forget/RustyText"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/121forget/RustyText?style=flat-square&label=Stars&color=yellow"></a>
+  <a href="https://github.com/121forget/RustyText/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/121forget/RustyText/total?style=flat-square&label=Downloads&color=brightgreen"></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0--or--later-red?style=flat-square"></a>
+  <a href="https://www.rust-lang.org/"><img alt="Rust" src="https://img.shields.io/badge/Rust-1.85%2B-orange?style=flat-square&logo=rust&logoColor=white"></a>
+  <a href="https://github.com/121forget/RustyText/releases"><img alt="Windows" src="https://img.shields.io/badge/Platform-Windows-blue?style=flat-square&logo=windows&logoColor=white"></a>
+</p>
+
+<p align="center"><a href="README.md">简体中文</a> | <b>English</b></p>
+
+RustyText is a native Windows text-selection toolbar rewritten and extended from **TextGO**. Select some text to translate it, search the web, transform text, or run custom actions.
+
+## Highlights
+
+- **Native and lightweight**: the tray, selection monitoring, and toolbar are built with Rust and Win32. The settings window opens on demand and releases its UI resources when closed, so no WebView2 needs to run in the background. In our Windows testing, background memory usage is about **5 MB** with settings closed and around **50+ MB** while settings are open.
+- **Flexible recognition and actions**: supports mouse drag, double-click, triple-click, Shift + click, and custom keyboard shortcuts. Each shortcut can be configured with its own recognition rules and actions.
+- **Rich built-in capabilities**: text and naming conversions, regular expressions, scripts, web search, LaTeX to OMML, AI actions, and installable third-party extensions.
+- **Fullscreen and scenario handling**: automatically pauses selection while a fullscreen application is active and resumes when leaving fullscreen, reducing accidental triggers in games, videos, and presentations. Also handles lock screen and sleep transitions.
+- **Isolated data and security**: uses its own application identity, config directory, and installation directory, separate from TextGO, and never overwrites TextGO files or settings. API keys are encrypted with Windows DPAPI, and config exports exclude secrets by default.
+
+## Recent Updates
+
+### v0.4.0
+
+- **Action groups**: a rule's action can be an action group with a custom name and icon, containing multiple selected actions. Clicking a group in the toolbar opens a secondary panel anchored to that button without hiding the toolbar; click again to collapse it. Groups can also be opened directly from "More".
+- **Unified output modes**: output is unified into six modes: Follow action, Copy, Popup, Popup + Copy, Direct replace, and Silent. An action group is a container without its own output setting, while each item inside configures its output independently. Rule rows and group items share the same icon-only output button, with the current mode shown on hover.
+- **Direct replace**: writes the result to the clipboard, switches back to the source window, and pastes it over the selection. If pasting fails, the result stays on the clipboard with a notice. Built-in text processors such as reverse text, trimming, and case/naming conversions use Direct replace by default.
+- **Browser selection for web search**: choose Chrome, Edge, Firefox, Opera, or domestic browsers such as Quark, QQ Browser, 360 Secure/Extreme, Sogou, Cheetah, 2345, and Maxthon, or provide a custom browser executable path. Leave empty to use the system default browser.
+- **Installer**: the finish page now offers a "Launch RustyText now" option.
+
+### v0.3.0
+
+- **Extension management**: the Extensions settings page switches between installed and installable extensions, with details, enable, disable, and uninstall actions, plus installation from local `.rtxext` packages. Upgrades preserve installed extensions and their enabled/disabled state.
+- **Editor jump extension**: after installing and enabling it, selecting text like `main.rs:42` or `Program.cs:10:27` opens the matching editor at the specified line or column, supporting VS Code, Notepad++, and others. A toolbar button is added automatically by default and can be disabled in settings.
+- **Compatibility and polish**: improved compatibility with the Magic Vision Community edition Dock; added a system tray icon visibility toggle; fixed the console window briefly flashing when launching `rustytext.exe`.
+
+### v0.2.0
+
+- Added an "Insert" button to the result popup that switches back to the original window and pastes the content.
+- Appearance settings can upload an application icon and adjust settings window corner radius; toolbar size is now a continuous 60%–200% slider.
+- Custom SVG, PNG, and ICO icons can be uploaded for rules and prompts.
+- The blacklist in General settings can be populated from installed applications.
+- Polished the About page; tray hover shows only RustyText and the context menu displays the version.
+
+## AI Features
+
+### One-way translation
+
+Select text and pick a target language to translate immediately, with no fixed language preset required. Each translation can choose Chinese, English, Japanese, or another target language for the current content.
+
+### Bilingual translation
+
+After choosing two languages, RustyText detects the translation direction from the selected text. For example, with Chinese and English configured, Chinese text is translated to English and English text to Chinese.
+
+### Chat mode
+
+Ask questions about selected text, paragraphs, or code. The result window streams responses and supports follow-up questions, making it useful for explaining code, summarizing articles, analyzing errors, polishing text, or discussing a selection.
+
+## Recognition and Actions
+
+- **Recognition**: built-in rules, regular expressions, classification models, language detection, and recognition methods provided by extensions, enabled per shortcut.
+- **Actions**: text conversion, naming conversion, LaTeX to OMML, opening links and paths, scripts, web search, AI actions, and extension actions.
+- **Action groups**: one recognition rule can map to an action group holding several common actions, presented as a secondary toolbar panel.
+- **Output modes**: every action (and every item inside an action group) independently chooses Follow action, Copy, Popup, Popup + Copy, Direct replace, or Silent.
+- **Extensions**: distributed as standalone packages that can be installed, enabled, or uninstalled from Extensions settings; optional capabilities include editor line/column jumps.
+- **Minimal toolbar**: supports an icon-only minimal mode, plus system, light, and dark themes.
+
+## Installation
+
+Download the latest `RustyText-0.4.0-setup.exe` from [Releases](https://github.com/121forget/RustyText/releases) and run the installer. You can launch RustyText directly from the final installer page.
+
+## Relationship with TextGO
+
+RustyText is rewritten and extended from [C5H12O5/TextGO](https://github.com/C5H12O5/TextGO), reimplementing background monitoring, the tray, and the toolbar with Rust and native Windows components. Thanks to TextGO author Xylitol (C5H12O5) and project contributors for the original implementation and design.
+
+RustyText adds background resource optimizations, fullscreen selection pausing, on-demand one-way translation with per-translation target language selection, bilingual translation, AI chat mode, as well as action groups, unified output modes with direct replace, and extension management.
+
+RustyText and TextGO run independently with separate application identities, config directories, protocols, and installation directories, and RustyText does not overwrite TextGO program files or user configuration.
+
+## Build
+
+Requires Rust 1.85+, MSVC, Windows SDK, and NSIS 3.11.
+
+```powershell
+cargo test --workspace
+cargo build --release
+.\scripts\build-installer.ps1
+```
+
+If NSIS is installed in a custom directory, pass `-MakensisPath` to point to `makensis.exe`. Build outputs go to `target/`. The repository does not include build artifacts, installers, user data, TextGO data, credentials, or key files.
+
+## License
+
+RustyText continues TextGO's `GPL-3.0-or-later` license; see [LICENSE](LICENSE) for the full terms. Upstream copyright notices and third-party asset licenses are listed in [NOTICE.md](NOTICE.md).
