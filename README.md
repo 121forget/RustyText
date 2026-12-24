@@ -4,8 +4,6 @@
 
 <h1 align="center">RustyText</h1>
 
-<hr>
-
 <p align="center"><b>Windows 原生划词工具栏 · 轻量 · 低内存</b></p>
 
 <p align="center">
@@ -16,6 +14,8 @@
   <a href="https://www.rust-lang.org/"><img alt="Rust" src="https://img.shields.io/badge/Rust-1.85%2B-orange?style=flat-square&logo=rust&logoColor=white"></a>
   <a href="https://github.com/121forget/RustyText/releases"><img alt="Windows" src="https://img.shields.io/badge/Platform-Windows-blue?style=flat-square&logo=windows&logoColor=white"></a>
 </p>
+
+<p align="center"><b>简体中文</b> | <a href="README.en.md">English</a></p>
 
 RustyText 是在 **TextGO** 基础上重写和扩展的 Windows 原生划词工具栏。划选文字后，可以快速翻译、搜索、转换文本或执行自定义动作。
 
