@@ -196,29 +196,45 @@ pub fn escape_html(text: &str) -> String {
     out
 }
 
+/// Returns the decoded character and consumed byte length when `tail` starts
+/// with one of the entities handled by the reference `unescape`.
+fn match_html_entity(tail: &str) -> Option<(char, usize)> {
+    for (entity, ch) in [
+        ("&amp;", '&'),
+        ("&lt;", '<'),
+        ("&gt;", '>'),
+        ("&quot;", '"'),
+    ] {
+        if tail.starts_with(entity) {
+            return Some((ch, entity.len()));
+        }
+    }
+    let after_hash = tail.strip_prefix("&#")?;
+    let zeros = after_hash.bytes().take_while(|&b| b == b'0').count();
+    if after_hash[zeros..].starts_with("39;") {
+        // `&#` + zeros + `39;`
+        Some(('\'', 2 + zeros + 3))
+    } else {
+        None
+    }
+}
+
 /// `es-toolkit` `unescape`: reverse of `escape`.
+///
+/// Mirrors the reference regex `&(?:amp|lt|gt|quot|#(0+)?39);`, so zero-padded
+/// apostrophe entities such as `&#039;` are decoded too.
 pub fn unescape_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(pos) = rest.find('&') {
         out.push_str(&rest[..pos]);
         let tail = &rest[pos..];
-        let mut replaced = false;
-        for (entity, ch) in [
-            ("&amp;", '&'),
-            ("&lt;", '<'),
-            ("&gt;", '>'),
-            ("&quot;", '"'),
-            ("&#39;", '\''),
-        ] {
-            if let Some(after) = tail.strip_prefix(entity) {
-                out.push(ch);
-                rest = after;
-                replaced = true;
-                break;
-            }
-        }
-        if !replaced {
+        if let Some((ch, len)) = match_html_entity(tail) {
+            out.push(ch);
+            rest = &tail[len..];
+        } else {
+            // Keep the raw character after `&`; retry from there so later
+            // entities in the same text are still decoded.
             out.push('&');
             rest = &tail[1..];
         }
@@ -227,67 +243,27 @@ pub fn unescape_html(text: &str) -> String {
     out
 }
 
-fn word_category(c: char) -> u8 {
-    if c.is_lowercase() {
-        1
-    } else if c.is_uppercase() {
-        2
-    } else if c.is_numeric() {
-        3
-    } else if c.is_alphabetic() {
-        4
-    } else {
-        0
-    }
+fn words_regex() -> &'static fancy_regex::Regex {
+    static RE: OnceLock<fancy_regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        fancy_regex::Regex::new(
+            r"\p{Lu}?\p{Ll}+|[0-9]+|\p{Lu}+(?!\p{Ll})|\p{Emoji_Presentation}|\p{Extended_Pictographic}|\p{L}+",
+        )
+        .expect("valid words regex")
+    })
 }
 
-/// Word tokenizer approximating `es-toolkit/string` `words` for the naming
-/// converters: splits on non-alphanumeric separators, lower→upper, acronym
-/// boundaries (`XMLHttp` -> `XML`, `Http`), letter↔digit transitions and
-/// uncased scripts (CJK) vs cased runs. Exact es-toolkit edge cases for
-/// contractions and emoji may be counted differently.
+/// Word tokenizer identical to `es-toolkit/string` `words`
+/// (`CASE_SPLIT_PATTERN`): cased runs (`XMLHttp` -> `XML`, `Http`),
+/// ASCII digits, letters of any script, and emoji are kept as words; all
+/// other characters act as separators. Used by the naming converters so they
+/// match the original TextGO output, including emoji and mixed-script text.
 pub fn words(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut prev_cat = 0u8;
-    for (i, &c) in chars.iter().enumerate() {
-        let cat = word_category(c);
-        if cat == 0 {
-            if !current.is_empty() {
-                out.push(std::mem::take(&mut current));
-            }
-            prev_cat = 0;
-            continue;
-        }
-        if !current.is_empty() {
-            let next_cat = chars.get(i + 1).map(|&n| word_category(n)).unwrap_or(0);
-            let boundary = match (prev_cat, cat) {
-                (1, 2) | (1, 3) | (2, 3) | (3, 1) | (3, 2) => true,
-                (2, 2) if next_cat == 1 => true,
-                (4, _) if cat != 4 => true,
-                (_, 4) if prev_cat != 4 => true,
-                _ => false,
-            };
-            if boundary {
-                out.push(std::mem::take(&mut current));
-            }
-        }
-        current.push(c);
-        prev_cat = cat;
-    }
-    if !current.is_empty() {
-        out.push(current);
-    }
-    out
-}
-
-fn upper_first(word: &str) -> String {
-    let mut chars = word.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
+    words_regex()
+        .find_iter(text)
+        .filter_map(Result::ok)
+        .map(|m| m.as_str().to_string())
+        .collect()
 }
 
 fn capitalize_lower(word: &str) -> String {
@@ -336,7 +312,7 @@ pub fn upper_case(text: &str) -> String {
 pub fn start_case(text: &str) -> String {
     words(text)
         .iter()
-        .map(|w| upper_first(w))
+        .map(|w| capitalize_lower(w))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -365,61 +341,120 @@ pub fn constant_case(text: &str) -> String {
         .join("_")
 }
 
-fn deburr_char(c: char) -> Option<&'static str> {
-    Some(match c {
-        '\u{0300}'..='\u{036F}' => "",
-        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ā' | 'Ă' | 'Ą' => "A",
-        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => "a",
-        'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => "C",
-        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
-        'Ð' | 'Ď' | 'Đ' => "D",
-        'ð' | 'ď' | 'đ' => "d",
-        'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => "E",
-        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
-        'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => "G",
-        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
-        'Ĥ' | 'Ħ' => "H",
-        'ĥ' | 'ħ' => "h",
-        'Ì' | 'Í' | 'Î' | 'Ï' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' => "I",
-        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
-        'Ĵ' => "J",
-        'ĵ' => "j",
-        'Ķ' => "K",
-        'ķ' => "k",
-        'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => "L",
-        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
-        'Ñ' | 'Ń' | 'Ņ' | 'Ň' => "N",
-        'ñ' | 'ń' | 'ņ' | 'ň' => "n",
-        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Ō' | 'Ŏ' | 'Ő' => "O",
-        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
-        'Ŕ' | 'Ŗ' | 'Ř' => "R",
-        'ŕ' | 'ŗ' | 'ř' => "r",
-        'Ś' | 'Ŝ' | 'Ş' | 'Š' => "S",
-        'ś' | 'ŝ' | 'ş' | 'š' => "s",
-        'Ţ' | 'Ť' | 'Ŧ' => "T",
-        'ţ' | 'ť' | 'ŧ' => "t",
-        'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => "U",
-        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
-        'Ŵ' => "W",
-        'ŵ' => "w",
-        'Ý' | 'Ÿ' | 'Ŷ' => "Y",
-        'ý' | 'ÿ' | 'ŷ' => "y",
-        'Ź' | 'Ż' | 'Ž' => "Z",
-        'ź' | 'ż' | 'ž' => "z",
-        'Æ' => "Ae",
-        'æ' => "ae",
-        'Œ' => "Oe",
-        'œ' => "oe",
-        'ß' => "ss",
-        'Þ' => "Th",
-        'þ' => "th",
-        _ => return None,
-    })
+/// Deburring outputs for every Latin letter the reference touches (Latin-1
+/// Supplement, Latin Extended-A/B, Latin Extended Additional, Kelvin and
+/// Angstrom signs), generated from `es-toolkit`'s NFD-based `deburrChar`.
+/// Sorted by code point for binary search.
+#[rustfmt::skip]
+const DEBURR_TABLE: &[(u32, &str)] = &[
+    (0x00C0, "A"), (0x00C1, "A"), (0x00C2, "A"), (0x00C3, "A"), (0x00C4, "A"), (0x00C5, "A"),
+    (0x00C6, "Ae"), (0x00C7, "C"), (0x00C8, "E"), (0x00C9, "E"), (0x00CA, "E"), (0x00CB, "E"),
+    (0x00CC, "I"), (0x00CD, "I"), (0x00CE, "I"), (0x00CF, "I"), (0x00D0, "D"), (0x00D1, "N"),
+    (0x00D2, "O"), (0x00D3, "O"), (0x00D4, "O"), (0x00D5, "O"), (0x00D6, "O"), (0x00D8, "O"),
+    (0x00D9, "U"), (0x00DA, "U"), (0x00DB, "U"), (0x00DC, "U"), (0x00DD, "Y"), (0x00DE, "Th"),
+    (0x00DF, "ss"), (0x00E0, "a"), (0x00E1, "a"), (0x00E2, "a"), (0x00E3, "a"), (0x00E4, "a"),
+    (0x00E5, "a"), (0x00E6, "ae"), (0x00E7, "c"), (0x00E8, "e"), (0x00E9, "e"), (0x00EA, "e"),
+    (0x00EB, "e"), (0x00EC, "i"), (0x00ED, "i"), (0x00EE, "i"), (0x00EF, "i"), (0x00F0, "d"),
+    (0x00F1, "n"), (0x00F2, "o"), (0x00F3, "o"), (0x00F4, "o"), (0x00F5, "o"), (0x00F6, "o"),
+    (0x00F8, "o"), (0x00F9, "u"), (0x00FA, "u"), (0x00FB, "u"), (0x00FC, "u"), (0x00FD, "y"),
+    (0x00FE, "th"), (0x00FF, "y"), (0x0100, "A"), (0x0101, "a"), (0x0102, "A"), (0x0103, "a"),
+    (0x0104, "A"), (0x0105, "a"), (0x0106, "C"), (0x0107, "c"), (0x0108, "C"), (0x0109, "c"),
+    (0x010A, "C"), (0x010B, "c"), (0x010C, "C"), (0x010D, "c"), (0x010E, "D"), (0x010F, "d"),
+    (0x0110, "D"), (0x0111, "d"), (0x0112, "E"), (0x0113, "e"), (0x0114, "E"), (0x0115, "e"),
+    (0x0116, "E"), (0x0117, "e"), (0x0118, "E"), (0x0119, "e"), (0x011A, "E"), (0x011B, "e"),
+    (0x011C, "G"), (0x011D, "g"), (0x011E, "G"), (0x011F, "g"), (0x0120, "G"), (0x0121, "g"),
+    (0x0122, "G"), (0x0123, "g"), (0x0124, "H"), (0x0125, "h"), (0x0126, "H"), (0x0127, "h"),
+    (0x0128, "I"), (0x0129, "i"), (0x012A, "I"), (0x012B, "i"), (0x012C, "I"), (0x012D, "i"),
+    (0x012E, "I"), (0x012F, "i"), (0x0130, "I"), (0x0131, "i"), (0x0132, "IJ"), (0x0133, "ij"),
+    (0x0134, "J"), (0x0135, "j"), (0x0136, "K"), (0x0137, "k"), (0x0138, "k"), (0x0139, "L"),
+    (0x013A, "l"), (0x013B, "L"), (0x013C, "l"), (0x013D, "L"), (0x013E, "l"), (0x013F, "L"),
+    (0x0140, "l"), (0x0141, "L"), (0x0142, "l"), (0x0143, "N"), (0x0144, "n"), (0x0145, "N"),
+    (0x0146, "n"), (0x0147, "N"), (0x0148, "n"), (0x0149, "'n"), (0x014A, "N"), (0x014B, "n"),
+    (0x014C, "O"), (0x014D, "o"), (0x014E, "O"), (0x014F, "o"), (0x0150, "O"), (0x0151, "o"),
+    (0x0152, "Oe"), (0x0153, "oe"), (0x0154, "R"), (0x0155, "r"), (0x0156, "R"), (0x0157, "r"),
+    (0x0158, "R"), (0x0159, "r"), (0x015A, "S"), (0x015B, "s"), (0x015C, "S"), (0x015D, "s"),
+    (0x015E, "S"), (0x015F, "s"), (0x0160, "S"), (0x0161, "s"), (0x0162, "T"), (0x0163, "t"),
+    (0x0164, "T"), (0x0165, "t"), (0x0166, "T"), (0x0167, "t"), (0x0168, "U"), (0x0169, "u"),
+    (0x016A, "U"), (0x016B, "u"), (0x016C, "U"), (0x016D, "u"), (0x016E, "U"), (0x016F, "u"),
+    (0x0170, "U"), (0x0171, "u"), (0x0172, "U"), (0x0173, "u"), (0x0174, "W"), (0x0175, "w"),
+    (0x0176, "Y"), (0x0177, "y"), (0x0178, "Y"), (0x0179, "Z"), (0x017A, "z"), (0x017B, "Z"),
+    (0x017C, "z"), (0x017D, "Z"), (0x017E, "z"), (0x017F, "s"), (0x01A0, "O"), (0x01A1, "o"),
+    (0x01AF, "U"), (0x01B0, "u"), (0x01CD, "A"), (0x01CE, "a"), (0x01CF, "I"), (0x01D0, "i"),
+    (0x01D1, "O"), (0x01D2, "o"), (0x01D3, "U"), (0x01D4, "u"), (0x01D5, "U"), (0x01D6, "u"),
+    (0x01D7, "U"), (0x01D8, "u"), (0x01D9, "U"), (0x01DA, "u"), (0x01DB, "U"), (0x01DC, "u"),
+    (0x01DE, "A"), (0x01DF, "a"), (0x01E0, "A"), (0x01E1, "a"), (0x01E2, "Ae"), (0x01E3, "ae"),
+    (0x01E6, "G"), (0x01E7, "g"), (0x01E8, "K"), (0x01E9, "k"), (0x01EA, "O"), (0x01EB, "o"),
+    (0x01EC, "O"), (0x01ED, "o"), (0x01EE, "Ʒ"), (0x01EF, "ʒ"), (0x01F0, "j"), (0x01F4, "G"),
+    (0x01F5, "g"), (0x01F8, "N"), (0x01F9, "n"), (0x01FA, "A"), (0x01FB, "a"), (0x01FC, "Ae"),
+    (0x01FD, "ae"), (0x01FE, "O"), (0x01FF, "o"), (0x0200, "A"), (0x0201, "a"), (0x0202, "A"),
+    (0x0203, "a"), (0x0204, "E"), (0x0205, "e"), (0x0206, "E"), (0x0207, "e"), (0x0208, "I"),
+    (0x0209, "i"), (0x020A, "I"), (0x020B, "i"), (0x020C, "O"), (0x020D, "o"), (0x020E, "O"),
+    (0x020F, "o"), (0x0210, "R"), (0x0211, "r"), (0x0212, "R"), (0x0213, "r"), (0x0214, "U"),
+    (0x0215, "u"), (0x0216, "U"), (0x0217, "u"), (0x0218, "S"), (0x0219, "s"), (0x021A, "T"),
+    (0x021B, "t"), (0x021E, "H"), (0x021F, "h"), (0x0226, "A"), (0x0227, "a"), (0x0228, "E"),
+    (0x0229, "e"), (0x022A, "O"), (0x022B, "o"), (0x022C, "O"), (0x022D, "o"), (0x022E, "O"),
+    (0x022F, "o"), (0x0230, "O"), (0x0231, "o"), (0x0232, "Y"), (0x0233, "y"), (0x1E00, "A"),
+    (0x1E01, "a"), (0x1E02, "B"), (0x1E03, "b"), (0x1E04, "B"), (0x1E05, "b"), (0x1E06, "B"),
+    (0x1E07, "b"), (0x1E08, "C"), (0x1E09, "c"), (0x1E0A, "D"), (0x1E0B, "d"), (0x1E0C, "D"),
+    (0x1E0D, "d"), (0x1E0E, "D"), (0x1E0F, "d"), (0x1E10, "D"), (0x1E11, "d"), (0x1E12, "D"),
+    (0x1E13, "d"), (0x1E14, "E"), (0x1E15, "e"), (0x1E16, "E"), (0x1E17, "e"), (0x1E18, "E"),
+    (0x1E19, "e"), (0x1E1A, "E"), (0x1E1B, "e"), (0x1E1C, "E"), (0x1E1D, "e"), (0x1E1E, "F"),
+    (0x1E1F, "f"), (0x1E20, "G"), (0x1E21, "g"), (0x1E22, "H"), (0x1E23, "h"), (0x1E24, "H"),
+    (0x1E25, "h"), (0x1E26, "H"), (0x1E27, "h"), (0x1E28, "H"), (0x1E29, "h"), (0x1E2A, "H"),
+    (0x1E2B, "h"), (0x1E2C, "I"), (0x1E2D, "i"), (0x1E2E, "I"), (0x1E2F, "i"), (0x1E30, "K"),
+    (0x1E31, "k"), (0x1E32, "K"), (0x1E33, "k"), (0x1E34, "K"), (0x1E35, "k"), (0x1E36, "L"),
+    (0x1E37, "l"), (0x1E38, "L"), (0x1E39, "l"), (0x1E3A, "L"), (0x1E3B, "l"), (0x1E3C, "L"),
+    (0x1E3D, "l"), (0x1E3E, "M"), (0x1E3F, "m"), (0x1E40, "M"), (0x1E41, "m"), (0x1E42, "M"),
+    (0x1E43, "m"), (0x1E44, "N"), (0x1E45, "n"), (0x1E46, "N"), (0x1E47, "n"), (0x1E48, "N"),
+    (0x1E49, "n"), (0x1E4A, "N"), (0x1E4B, "n"), (0x1E4C, "O"), (0x1E4D, "o"), (0x1E4E, "O"),
+    (0x1E4F, "o"), (0x1E50, "O"), (0x1E51, "o"), (0x1E52, "O"), (0x1E53, "o"), (0x1E54, "P"),
+    (0x1E55, "p"), (0x1E56, "P"), (0x1E57, "p"), (0x1E58, "R"), (0x1E59, "r"), (0x1E5A, "R"),
+    (0x1E5B, "r"), (0x1E5C, "R"), (0x1E5D, "r"), (0x1E5E, "R"), (0x1E5F, "r"), (0x1E60, "S"),
+    (0x1E61, "s"), (0x1E62, "S"), (0x1E63, "s"), (0x1E64, "S"), (0x1E65, "s"), (0x1E66, "S"),
+    (0x1E67, "s"), (0x1E68, "S"), (0x1E69, "s"), (0x1E6A, "T"), (0x1E6B, "t"), (0x1E6C, "T"),
+    (0x1E6D, "t"), (0x1E6E, "T"), (0x1E6F, "t"), (0x1E70, "T"), (0x1E71, "t"), (0x1E72, "U"),
+    (0x1E73, "u"), (0x1E74, "U"), (0x1E75, "u"), (0x1E76, "U"), (0x1E77, "u"), (0x1E78, "U"),
+    (0x1E79, "u"), (0x1E7A, "U"), (0x1E7B, "u"), (0x1E7C, "V"), (0x1E7D, "v"), (0x1E7E, "V"),
+    (0x1E7F, "v"), (0x1E80, "W"), (0x1E81, "w"), (0x1E82, "W"), (0x1E83, "w"), (0x1E84, "W"),
+    (0x1E85, "w"), (0x1E86, "W"), (0x1E87, "w"), (0x1E88, "W"), (0x1E89, "w"), (0x1E8A, "X"),
+    (0x1E8B, "x"), (0x1E8C, "X"), (0x1E8D, "x"), (0x1E8E, "Y"), (0x1E8F, "y"), (0x1E90, "Z"),
+    (0x1E91, "z"), (0x1E92, "Z"), (0x1E93, "z"), (0x1E94, "Z"), (0x1E95, "z"), (0x1E96, "h"),
+    (0x1E97, "t"), (0x1E98, "w"), (0x1E99, "y"), (0x1E9B, "s"), (0x1EA0, "A"), (0x1EA1, "a"),
+    (0x1EA2, "A"), (0x1EA3, "a"), (0x1EA4, "A"), (0x1EA5, "a"), (0x1EA6, "A"), (0x1EA7, "a"),
+    (0x1EA8, "A"), (0x1EA9, "a"), (0x1EAA, "A"), (0x1EAB, "a"), (0x1EAC, "A"), (0x1EAD, "a"),
+    (0x1EAE, "A"), (0x1EAF, "a"), (0x1EB0, "A"), (0x1EB1, "a"), (0x1EB2, "A"), (0x1EB3, "a"),
+    (0x1EB4, "A"), (0x1EB5, "a"), (0x1EB6, "A"), (0x1EB7, "a"), (0x1EB8, "E"), (0x1EB9, "e"),
+    (0x1EBA, "E"), (0x1EBB, "e"), (0x1EBC, "E"), (0x1EBD, "e"), (0x1EBE, "E"), (0x1EBF, "e"),
+    (0x1EC0, "E"), (0x1EC1, "e"), (0x1EC2, "E"), (0x1EC3, "e"), (0x1EC4, "E"), (0x1EC5, "e"),
+    (0x1EC6, "E"), (0x1EC7, "e"), (0x1EC8, "I"), (0x1EC9, "i"), (0x1ECA, "I"), (0x1ECB, "i"),
+    (0x1ECC, "O"), (0x1ECD, "o"), (0x1ECE, "O"), (0x1ECF, "o"), (0x1ED0, "O"), (0x1ED1, "o"),
+    (0x1ED2, "O"), (0x1ED3, "o"), (0x1ED4, "O"), (0x1ED5, "o"), (0x1ED6, "O"), (0x1ED7, "o"),
+    (0x1ED8, "O"), (0x1ED9, "o"), (0x1EDA, "O"), (0x1EDB, "o"), (0x1EDC, "O"), (0x1EDD, "o"),
+    (0x1EDE, "O"), (0x1EDF, "o"), (0x1EE0, "O"), (0x1EE1, "o"), (0x1EE2, "O"), (0x1EE3, "o"),
+    (0x1EE4, "U"), (0x1EE5, "u"), (0x1EE6, "U"), (0x1EE7, "u"), (0x1EE8, "U"), (0x1EE9, "u"),
+    (0x1EEA, "U"), (0x1EEB, "u"), (0x1EEC, "U"), (0x1EED, "u"), (0x1EEE, "U"), (0x1EEF, "u"),
+    (0x1EF0, "U"), (0x1EF1, "u"), (0x1EF2, "Y"), (0x1EF3, "y"), (0x1EF4, "Y"), (0x1EF5, "y"),
+    (0x1EF6, "Y"), (0x1EF7, "y"), (0x1EF8, "Y"), (0x1EF9, "y"), (0x212A, "K"), (0x212B, "A"),
+];
+
+fn is_combining_mark(c: char) -> bool {
+    matches!(c as u32, 0x0300..=0x036F | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
 }
 
-/// Removes common Latin diacritics and combining marks (approximates
-/// `es-toolkit` `deburr`; non-Latin combining sequences outside the basic
-/// range are left as-is).
+fn deburr_char(c: char) -> Option<&'static str> {
+    if is_combining_mark(c) {
+        return Some("");
+    }
+    DEBURR_TABLE
+        .binary_search_by_key(&(c as u32), |&(code, _)| code)
+        .ok()
+        .map(|index| DEBURR_TABLE[index].1)
+}
+
+/// Removes Latin diacritics and combining marks, matching `es-toolkit`
+/// `deburr`: Latin-1 Supplement, Latin Extended-A/B, Latin Extended
+/// Additional, Kelvin/Angstrom signs, and the three combining-mark blocks are
+/// converted; other scripts are preserved.
 pub fn deburr(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -792,8 +827,8 @@ mod tests {
             "&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;"
         );
         assert_eq!(
-            builtin_text_result("unescape", "&lt;a&gt;&amp;&#39;&quot;").unwrap(),
-            "<a>&'\""
+            builtin_text_result("unescape", "&lt;a&gt;&amp;&#39;&quot;&#039;").unwrap(),
+            "<a>&'\"'"
         );
         assert_eq!(
             builtin_text_result("unescape", "a & b &unknown;").unwrap(),
@@ -825,11 +860,22 @@ mod tests {
         assert_eq!(words("walk1Meter"), vec!["walk", "1", "Meter"]);
         assert_eq!(words("你好 world"), vec!["你好", "world"]);
         assert!(words("  --  ").is_empty());
+        // es-toolkit keeps emoji as words, treats only ASCII digits as runs,
+        // and lets `\p{L}+` absorb adjacent uncased/cased letters alike.
+        assert_eq!(
+            words("camelCaseHTTPRequest🚀"),
+            vec!["camel", "Case", "HTTP", "Request", "🚀"]
+        );
+        assert_eq!(words("Keep unicode 😅"), vec!["Keep", "unicode", "😅"]);
+        assert_eq!(words("你好world"), vec!["你好world"]);
+        assert_eq!(words("foo²bar"), vec!["foo", "bar"]);
+        assert_eq!(words("ǅungla"), vec!["ǅungla"]);
 
         assert_eq!(camel_case("Foo Bar"), "fooBar");
         assert_eq!(camel_case("--foo-bar--"), "fooBar");
         assert_eq!(camel_case("__FOO_BAR__"), "fooBar");
         assert_eq!(camel_case("XMLHttpRequest"), "xmlHttpRequest");
+        assert_eq!(camel_case("Keep unicode 😅"), "keepUnicode😅");
         assert_eq!(camel_case(""), "");
         assert_eq!(pascal_case("foo_bar baz"), "FooBarBaz");
         assert_eq!(snake_case("camelCase"), "camel_case");
@@ -837,11 +883,16 @@ mod tests {
         assert_eq!(constant_case("Foo bar"), "FOO_BAR");
         assert_eq!(lower_case("fooBar BAZ"), "foo bar baz");
         assert_eq!(upper_case("fooBar baz"), "FOO BAR BAZ");
+        // startCase lowercases the remainder of every word.
         assert_eq!(start_case("fooBar baz"), "Foo Bar Baz");
+        assert_eq!(start_case("HELLO WORLD"), "Hello World");
 
         assert_eq!(deburr("déjà vu"), "deja vu");
         assert_eq!(deburr("Ærøskøbing Straße"), "Aeroskobing Strasse");
         assert_eq!(deburr("e\u{0301}"), "e");
+        assert_eq!(deburr("Tiếng Việt"), "Tieng Viet");
+        assert_eq!(deburr("Ĳsselmeer ŉ ŋ"), "IJsselmeer 'n n");
+        assert_eq!(deburr("a\u{20D0}b\u{FE20}c"), "abc");
         assert_eq!(deburr("中文"), "中文");
         for action in [
             "camel_case",
