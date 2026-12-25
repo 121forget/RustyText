@@ -29,6 +29,13 @@ RustyText is a native Windows text-selection toolbar rewritten and extended from
 
 ## Recent Updates
 
+### v0.5.0
+
+- **Result popup**: both the source text and the output are directly editable. The source appears above the output as a single line by default and expands via the chevron or Ctrl+Enter, with an accent-colored bar on the left. After editing the source, click "Rerun" to execute the current action again with the new text; streaming output never overwrites manual edits. After a translation finishes, the target-language picker stays visible at the bottom and switching the language re-translates the current source, while the other result-page buttons remain unchanged.
+- **Action group right-click**: left-click a toolbar action group to open its secondary panel, right-click to run its first action directly (no context menu), including groups inside the secondary panel. Action group settings now explain this behavior.
+- **Title bar theme toggle**: a dark/light toggle button now sits left of the minimize button (sun in light mode, moon in dark mode). Clicking switches and saves immediately, syncing the tray, toolbar, and result popup appearance.
+- **Custom lists**: the six custom lists (classification models, regex, scripts, AI chat, script execution, web search) now have a selection circle at the start of each row, with move-up/move-down and vector delete icons at the end. The header adds import and "Export selected" buttons, exporting selected rows as re-importable config JSON; the expanded editor panel no longer duplicates the delete button.
+
 ### v0.4.1
 
 - **Built-in text action fixes**: word splitting and naming conversions (camelCase, PascalCase, snake_case, kebab-case, CONSTANT_CASE, lower case, upper case, Start Case) now match original TextGO (es-toolkit) — word splitting keeps emoji and handles mixed-script text and non-ASCII digits; Start Case lowercases the rest of each word; Deburr covers more Latin Extended characters and combining marks; HTML unescape decodes zero-padded entities such as `&#039;`.
@@ -81,7 +88,7 @@ Ask questions about selected text, paragraphs, or code. The result window stream
 
 ## Installation
 
-Download the latest `RustyText-0.4.1-setup.exe` from [Releases](https://github.com/121forget/RustyText/releases) and run the installer. You can launch RustyText directly from the final installer page.
+Download the latest `RustyText-0.5.0-setup.exe` from [Releases](https://github.com/121forget/RustyText/releases) and run the installer. You can launch RustyText directly from the final installer page.
 
 ## Relationship with TextGO
 

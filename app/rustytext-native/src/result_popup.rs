@@ -12,18 +12,18 @@ use rustytext_core::constants::{POPUP_CORNER_RADIUS_MAX, POPUP_OPACITY_MAX, POPU
 use rustytext_core::gesture::Point;
 use rustytext_core::model::{Settings, NATURAL_CASES};
 use windows_sys::Win32::Foundation::{
-    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetCapture, GetFocus, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus,
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    EnableWindow, GetCapture, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture,
+    SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::actions::{ActionError, PendingPrompt};
+use crate::actions::{ActionError, ActionReport, PendingPrompt};
 use crate::ai::AiEngine;
 use crate::history::HistoryHandle;
 
@@ -42,6 +42,10 @@ const TARGET: i32 = 108;
 const TRANSLATE: i32 = 109;
 const SCROLL: i32 = 110;
 const INSERT: i32 = 111;
+const SOURCE: i32 = 112;
+const SOURCE_TOGGLE: i32 = 113;
+const RERUN: i32 = 114;
+const SOURCE_SINGLE: i32 = 115;
 
 const INSET: i32 = 14;
 const ICON_BUTTON: i32 = 32;
@@ -100,7 +104,7 @@ impl PopupPalette {
         } else {
             Self {
                 frame: colorref(0xf3f4f6),
-                surface: colorref(0xffffff),
+                surface: colorref(0xf8f9fb),
                 text: colorref(0x111827),
                 muted: colorref(0x4b5563),
                 button: colorref(0xe6eaf2),
@@ -120,6 +124,7 @@ impl PopupPalette {
 }
 
 static BODY_ORIGINAL: OnceLock<isize> = OnceLock::new();
+static SOURCE_ORIGINAL: OnceLock<isize> = OnceLock::new();
 
 /// Small vector glyphs used by the result window. They are rasterised to an
 /// alpha mask and tinted with the button's foreground colour, so normal,
@@ -134,12 +139,14 @@ enum PopupIcon {
     ChatPlus,
     Send,
     Chevron,
+    ChevronUp,
     Check,
+    Rerun,
 }
 
 impl PopupIcon {
     #[cfg(test)]
-    const ALL: [PopupIcon; 9] = [
+    const ALL: [PopupIcon; 11] = [
         Self::Pin,
         Self::Close,
         Self::Copy,
@@ -148,7 +155,9 @@ impl PopupIcon {
         Self::ChatPlus,
         Self::Send,
         Self::Chevron,
+        Self::ChevronUp,
         Self::Check,
+        Self::Rerun,
     ];
 
     fn bytes(self) -> &'static [u8] {
@@ -185,9 +194,17 @@ impl PopupIcon {
                 env!("CARGO_MANIFEST_DIR"),
                 "/assets/icons/popup-chevron.svg"
             )),
+            Self::ChevronUp => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/popup-chevron-up.svg"
+            )),
             Self::Check => include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/assets/icons/check.svg"
+            )),
+            Self::Rerun => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/popup-rerun.svg"
             )),
         }
     }
@@ -200,7 +217,7 @@ struct IconMask {
 
 type IconCache = Mutex<HashMap<(PopupIcon, i32), Arc<IconMask>>>;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Revision {
     generation: u64,
     status: SessionStatus,
@@ -208,29 +225,51 @@ struct Revision {
     chunks: u64,
 }
 
+/// Re-executes the original rule with the edited source text. Returns the
+/// action report so the popup can update itself in place, or a displayable
+/// error message.
+pub type RerunHook = Arc<dyn Fn(&str) -> Result<ActionReport, String> + Send + Sync>;
+
 pub enum ResultRequest {
-    Session(u64),
+    Session { id: u64, source: String },
     PendingPrompt(Arc<PendingPrompt>),
     /// Plain text result from a built-in text action, shown in the same window.
-    Text(String),
+    Text { text: String, source: String },
 }
 
 struct WindowState {
     engine: Arc<AiEngine>,
     history: Option<Arc<HistoryHandle>>,
+    rerun: Option<RerunHook>,
     session_id: Cell<Option<u64>>,
     pending: RefCell<Option<Arc<PendingPrompt>>>,
     /// Window that owned the selection before the popup opened; the insert
     /// button hands focus back to it before pasting the result.
     source_window: Option<isize>,
     /// True for a built-in text result (no AI session or follow-up composer).
-    plain: bool,
+    plain: Cell<bool>,
+    /// True for a translation popup, where the target language stays switchable
+    /// from the title bar even after a result is shown.
+    translation: Cell<bool>,
+    /// True once the first translation has been sent; distinguishes the initial
+    /// footer picker from the compact header switcher.
+    translation_started: Cell<bool>,
+    /// Draft kept for re-translating with a different target language.
+    translation_draft: RefCell<Option<Arc<PendingPrompt>>>,
     target: Cell<usize>,
     target_list: Cell<HWND>,
     pinned: Cell<bool>,
     composing: Cell<bool>,
     can_follow: Cell<bool>,
     submitting: Cell<bool>,
+    /// Authoritative value of the editable source region.
+    source_text: RefCell<String>,
+    source_expanded: Cell<bool>,
+    /// Whether the user has edited the output; blocks streaming overwrite.
+    output_dirty: Cell<bool>,
+    /// Guards `EN_CHANGE` notifications caused by programmatic `set_text`.
+    syncing: Cell<bool>,
+    revision: RefCell<Option<Revision>>,
     copy_text: RefCell<String>,
     transcript: RefCell<String>,
     current_question: RefCell<String>,
@@ -240,8 +279,14 @@ struct WindowState {
     field: HBRUSH,
     ui_font: HFONT,
     body_font: HFONT,
+    x: i32,
+    y: i32,
     width: i32,
-    height: i32,
+    expanded_height: i32,
+    /// Height of the collapsed single-line source EDIT, vertically centered in the source row.
+    source_single_h: i32,
+    /// Corner radius (ellipse diameter) shared by all editable text fields.
+    field_radius: i32,
     scale: f64,
 }
 
@@ -250,8 +295,33 @@ impl WindowState {
         scaled(self.scale, value)
     }
 
+    fn window_height(&self) -> i32 {
+        if self.source_expanded.get() {
+            self.expanded_height
+        } else {
+            self.px(274)
+        }
+    }
+
+    /// Initial footer picker: shown only before the first translation is sent.
+    fn choosing_translation(&self) -> bool {
+        self.translation.get()
+            && !self.plain.get()
+            && !self.translation_started.get()
+            && self
+                .pending
+                .borrow()
+                .as_ref()
+                .is_some_and(|draft| !draft.is_question())
+    }
+
+    /// Footer switcher: stays available on the translation result page.
+    fn footer_target(&self) -> bool {
+        self.translation.get() && !self.plain.get() && self.translation_started.get()
+    }
+
     fn footer_top(&self) -> i32 {
-        self.height - self.px(46)
+        self.window_height() - self.px(46)
     }
 
     fn layout(&self, hwnd: HWND) {
@@ -259,13 +329,10 @@ impl WindowState {
         let right = self.width - pad;
         let footer = self.footer_top();
         let button_h = self.px(ICON_BUTTON);
-        let choosing_translation = self
-            .pending
-            .borrow()
-            .as_ref()
-            .is_some_and(|draft| !draft.is_question());
+        let choosing_translation = self.choosing_translation();
+        let footer_target = self.footer_target();
         let composing = self.composing.get();
-        let plain = self.plain;
+        let plain = self.plain.get();
         let header_w = self.px(HEADER_BUTTON_W);
         let header_h = self.px(HEADER_BUTTON_H);
         let gap = self.px(8);
@@ -275,6 +342,9 @@ impl WindowState {
             ShowWindow(child, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
         };
         place(PIN, true, pad, self.px(10), header_w, header_h);
+        let has_rerun = self.rerun.is_some();
+        let rerun_left = right - header_w - gap - header_w;
+        place(RERUN, has_rerun, rerun_left, self.px(10), header_w, header_h);
         place(
             CLOSE,
             true,
@@ -283,20 +353,38 @@ impl WindowState {
             header_w,
             header_h,
         );
+        let title_left = pad + header_w + gap;
+        let title_right = if has_rerun {
+            rerun_left - gap
+        } else {
+            right - header_w - gap
+        };
         place(
             TITLE,
             true,
-            pad + header_w + gap,
+            title_left,
             self.px(15),
-            self.width - 2 * pad - 2 * (header_w + gap),
+            (title_right - title_left).max(1),
             self.px(22),
         );
         place(STATUS, true, pad, self.px(47), right - pad, self.px(23));
-        let body_top = self.px(73);
+        self.layout_source(hwnd);
+        let source_h = if self.source_expanded.get() {
+            self.px(150)
+        } else {
+            self.px(30)
+        };
+        let body_top = self.px(73) + source_h + self.px(8);
         let body_bottom = footer - self.px(10);
-        let body_h = body_bottom - body_top;
-        let body_right = right - self.px(SCROLL_AREA);
-        place(BODY, true, pad, body_top, body_right - pad, body_h);
+        let body_h = (body_bottom - body_top).max(1);
+        // Both editable boxes share the same left/right bounds: right of the
+        // accent bar, left of the scrollbar column.
+        let (body_left, body_right) = self.field_bounds();
+        let body_w = body_right - body_left;
+        place(BODY, true, body_left, body_top, body_w, body_h);
+        unsafe {
+            apply_field_region(GetDlgItem(hwnd, BODY), body_w, body_h, self.field_radius);
+        }
         place(
             SCROLL,
             true,
@@ -314,8 +402,21 @@ impl WindowState {
             button_h,
             button_h,
         );
+        // The target field expands into an owner-drawn popup list and remains
+        // in the footer on the result page so the language stays switchable.
+        let target_w = if choosing_translation {
+            right - button_h - gap - pad
+        } else {
+            self.px(140)
+        };
+        let target_left = right - button_h - gap - target_w;
         let question_left = pad + 2 * (button_h + gap);
-        let question_w = right - button_h - gap - question_left;
+        let question_right = if footer_target {
+            target_left - gap
+        } else {
+            right - button_h - gap
+        };
+        let question_w = question_right - question_left;
         place(
             QUESTION,
             !choosing_translation && !plain && composing,
@@ -332,16 +433,29 @@ impl WindowState {
             button_h,
             button_h,
         );
-        // The target field expands into an owner-drawn popup list.
-        let target_w = right - button_h - gap - pad;
         place(
             TARGET,
-            choosing_translation,
-            pad,
+            self.translation.get() && !plain,
+            if choosing_translation {
+                pad
+            } else {
+                target_left
+            },
             footer,
             target_w,
             button_h,
         );
+        unsafe {
+            set_tooltip_text(
+                self,
+                GetDlgItem(hwnd, TARGET),
+                if footer_target {
+                    "切换目标语言"
+                } else {
+                    "请选择目标语言"
+                },
+            );
+        }
         place(
             TRANSLATE,
             choosing_translation,
@@ -350,23 +464,326 @@ impl WindowState {
             button_h,
             button_h,
         );
-        if question_w > 0 && button_h > 0 {
-            unsafe {
-                let question = GetDlgItem(hwnd, QUESTION);
-                let region = CreateRoundRectRgn(
-                    0,
-                    0,
-                    question_w + 1,
-                    button_h + 1,
-                    self.px(16),
-                    self.px(16),
-                );
-                if !region.is_null() && SetWindowRgn(question, region, 0) == 0 {
-                    DeleteObject(region);
-                }
-            }
+        unsafe {
+            apply_field_region(
+                GetDlgItem(hwnd, QUESTION),
+                question_w,
+                button_h,
+                self.field_radius,
+            );
         }
         invalidate_scroll(hwnd);
+    }
+
+    /// Shared horizontal bounds of the editable source and output boxes.
+    fn field_bounds(&self) -> (i32, i32) {
+        let pad = self.px(INSET);
+        (
+            pad + self.px(10),
+            self.width - pad - self.px(SCROLL_AREA),
+        )
+    }
+
+    fn source_height(&self) -> i32 {
+        if self.source_expanded.get() {
+            self.px(150)
+        } else {
+            self.px(30)
+        }
+    }
+
+    fn active_source(&self, hwnd: HWND) -> HWND {
+        unsafe {
+            GetDlgItem(
+                hwnd,
+                if self.source_expanded.get() {
+                    SOURCE
+                } else {
+                    SOURCE_SINGLE
+                },
+            )
+        }
+    }
+
+    fn source_needs_toggle(&self, hwnd: HWND, text: &str, available_w: i32) -> bool {
+        if text.contains('\n') || text.contains('\r') {
+            return true;
+        }
+        unsafe {
+            let edit = GetDlgItem(hwnd, SOURCE_SINGLE);
+            let dc = GetDC(edit);
+            if dc.is_null() {
+                return true;
+            }
+            let font = SendMessageW(edit, WM_GETFONT, 0, 0) as HFONT;
+            let previous = if font.is_null() {
+                null_mut()
+            } else {
+                SelectObject(dc, font as HGDIOBJ)
+            };
+            let units = wide(text);
+            let mut extent = SIZE::default();
+            let overflow = GetTextExtentPoint32W(
+                dc,
+                units.as_ptr(),
+                units.len().saturating_sub(1) as i32,
+                &mut extent,
+            ) != 0
+                && extent.cx > available_w;
+            if !previous.is_null() {
+                SelectObject(dc, previous);
+            }
+            ReleaseDC(edit, dc);
+            overflow
+        }
+    }
+
+    fn layout_source(&self, hwnd: HWND) {
+        let right = self.width - self.px(INSET);
+        let source_top = self.px(73);
+        let source_h = self.source_height();
+        let toggle_w = self.px(SCROLL_WIDTH);
+        let (left, source_right) = self.field_bounds();
+        let candidate_w = (source_right - left).max(1);
+        let text = unsafe { read_text(self.active_source(hwnd)) };
+        let show_toggle = self.source_expanded.get()
+            || self.source_needs_toggle(hwnd, &text, candidate_w);
+        unsafe {
+            let width = candidate_w;
+            let single_h = self.source_single_h.min(source_h);
+            let single_top = source_top + (source_h - single_h) / 2;
+            let single = GetDlgItem(hwnd, SOURCE_SINGLE);
+            MoveWindow(single, left, single_top, width, single_h, 1);
+            apply_field_region(single, width, single_h, self.field_radius);
+            let multi = GetDlgItem(hwnd, SOURCE);
+            MoveWindow(multi, left, source_top, width, source_h, 1);
+            apply_field_region(multi, width, source_h, self.field_radius);
+            let active = self.active_source(hwnd);
+            ShowWindow(active, SW_SHOWNOACTIVATE);
+            ShowWindow(
+                if self.source_expanded.get() {
+                    GetDlgItem(hwnd, SOURCE_SINGLE)
+                } else {
+                    GetDlgItem(hwnd, SOURCE)
+                },
+                SW_HIDE,
+            );
+            let toggle_h = self.px(24).min(source_h);
+            let toggle = GetDlgItem(hwnd, SOURCE_TOGGLE);
+            MoveWindow(
+                toggle,
+                right - self.px(SCROLL_WIDTH),
+                source_top + (source_h - toggle_h) / 2,
+                toggle_w,
+                toggle_h,
+                1,
+            );
+            ShowWindow(
+                toggle,
+                if show_toggle {
+                    SW_SHOWNOACTIVATE
+                } else {
+                    SW_HIDE
+                },
+            );
+            let caption = if self.source_expanded.get() {
+                "收起原文"
+            } else {
+                "展开全部原文"
+            };
+            set_tooltip_text(self, toggle, caption);
+            InvalidateRect(hwnd, null(), 0);
+        }
+    }
+
+    fn toggle_source_expanded(&self, hwnd: HWND) {
+        let next = !self.source_expanded.get();
+        let from = self.active_source(hwnd);
+        // ES_MULTILINE cannot be toggled safely after creation, so the two
+        // source EDITs swap visibility while keeping text and caret in sync.
+        let text = unsafe { read_text(from) };
+        let mut start = 0u32;
+        let mut end = 0u32;
+        unsafe {
+            SendMessageW(
+                from,
+                EM_GETSEL,
+                &mut start as *mut u32 as WPARAM,
+                &mut end as *mut u32 as LPARAM,
+            );
+        }
+        self.source_expanded.set(next);
+        self.source_text.replace(text.clone());
+        unsafe {
+            MoveWindow(hwnd, self.x, self.y, self.width, self.window_height(), 1);
+            self.layout(hwnd);
+            let to = self.active_source(hwnd);
+            set_text_synced(to, &text, self);
+            SendMessageW(to, EM_SETSEL, start as WPARAM, end as LPARAM);
+            SendMessageW(to, EM_SCROLLCARET, 0, 0);
+            if GetFocus() == from {
+                SetFocus(to);
+            }
+            InvalidateRect(hwnd, null(), 0);
+        }
+    }
+
+    fn sync(&self, hwnd: HWND) {
+        let Some(id) = self.session_id.get() else {
+            return;
+        };
+        if let Some(snapshot) = self.engine.snapshot(id) {
+            self.render(hwnd, &snapshot);
+        } else {
+            self.can_follow.set(false);
+            unsafe {
+                set_text(
+                    GetDlgItem(hwnd, STATUS),
+                    "结果已不可用，请重新运行此动作。",
+                );
+            }
+            self.controls(hwnd);
+        }
+    }
+
+    fn render(&self, hwnd: HWND, snapshot: &SessionSnapshot) {
+        let revision = Revision {
+            generation: snapshot.generation,
+            status: snapshot.status,
+            attempt: snapshot.attempt,
+            chunks: snapshot.chunks,
+        };
+        if self.revision.borrow().as_ref() == Some(&revision) {
+            return;
+        }
+        let (status, result, copyable) = display(snapshot);
+        let mut rendered = self.transcript.borrow().clone();
+        let question = self.current_question.borrow();
+        if !question.is_empty() {
+            if !rendered.is_empty() {
+                rendered.push_str("\n\n");
+            }
+            rendered.push_str(&question);
+            if !result.is_empty() {
+                rendered.push_str("\n\nAI：");
+            }
+        }
+        rendered.push_str(result);
+        let previous = *self.revision.borrow();
+        let new_turn = previous.as_ref().is_some_and(|prev| prev.generation != revision.generation);
+        let overwrite = new_turn || !self.output_dirty.get();
+        unsafe {
+            let body = GetDlgItem(hwnd, BODY);
+            set_text(GetDlgItem(hwnd, STATUS), status);
+            if overwrite {
+                let mut start = 0u32;
+                let mut end = 0u32;
+                SendMessageW(
+                    body,
+                    EM_GETSEL,
+                    &mut start as *mut u32 as WPARAM,
+                    &mut end as *mut u32 as LPARAM,
+                );
+                let line = SendMessageW(body, EM_GETFIRSTVISIBLELINE, 0, 0) as i32;
+                let (before_first, before_lines, before_visible) = text_view_metrics(body);
+                let at_bottom = before_first + before_visible >= before_lines;
+                set_text_synced(body, &rendered, self);
+                if !question.is_empty() && (new_turn || (at_bottom && start == end)) {
+                    SendMessageW(body, WM_VSCROLL, SB_BOTTOM as WPARAM, 0);
+                    let (after_first, after_lines, after_visible) = text_view_metrics(body);
+                    if after_first + after_visible < after_lines {
+                        SendMessageW(body, EM_LINESCROLL, 0, after_lines as LPARAM);
+                    }
+                } else if previous.is_some() {
+                    SendMessageW(body, EM_SETSEL, start as WPARAM, end as LPARAM);
+                    let current = SendMessageW(body, EM_GETFIRSTVISIBLELINE, 0, 0) as i32;
+                    SendMessageW(body, EM_LINESCROLL, 0, (line - current) as LPARAM);
+                }
+                *self.copy_text.borrow_mut() = if copyable {
+                    result.to_owned()
+                } else {
+                    String::new()
+                };
+                self.output_dirty.set(false);
+                EnableWindow(GetDlgItem(hwnd, COPY), i32::from(copyable));
+                EnableWindow(GetDlgItem(hwnd, INSERT), i32::from(copyable));
+            } else {
+                let has_output = !read_text(body).is_empty();
+                EnableWindow(GetDlgItem(hwnd, COPY), i32::from(has_output));
+                EnableWindow(GetDlgItem(hwnd, INSERT), i32::from(has_output));
+            }
+            invalidate_scroll(hwnd);
+            let can_follow = (snapshot.status == SessionStatus::Completed && copyable)
+                || (snapshot.status != SessionStatus::Streaming && !question.is_empty());
+            self.can_follow.set(can_follow);
+            self.controls(hwnd);
+        }
+        *self.revision.borrow_mut() = Some(revision);
+    }
+
+    fn rerun_now(&self, hwnd: HWND) {
+        let Some(hook) = self.rerun.as_ref() else {
+            return;
+        };
+        let source = unsafe { read_text(self.active_source(hwnd)) };
+        if source.trim().is_empty() {
+            unsafe { set_text(GetDlgItem(hwnd, STATUS), "原文为空，无法重新运行") };
+            return;
+        }
+        *self.source_text.borrow_mut() = source.clone();
+        match hook(&source) {
+            Ok(report) => {
+                self.apply_report(hwnd, report);
+            }
+            Err(message) => unsafe { set_text(GetDlgItem(hwnd, STATUS), &message) },
+        }
+    }
+
+    fn apply_report(&self, hwnd: HWND, report: ActionReport) {
+        let ActionReport {
+            pending_prompt,
+            ai_session_id,
+            popup_text,
+            replace_text,
+            ..
+        } = report;
+        *self.revision.borrow_mut() = None;
+        self.output_dirty.set(false);
+        self.transcript.borrow_mut().clear();
+        self.current_question.borrow_mut().clear();
+        let plain_text = popup_text.or(replace_text);
+        let asking = pending_prompt
+            .as_ref()
+            .is_some_and(|draft| draft.is_question());
+        let draft = pending_prompt.map(Arc::<PendingPrompt>::from);
+        let translation = draft
+            .as_ref()
+            .is_some_and(|draft| draft.chooses_translation_target());
+        self.translation.set(translation);
+        self.translation_started.set(false);
+        *self.translation_draft.borrow_mut() = if translation { draft.clone() } else { None };
+        *self.pending.borrow_mut() = draft;
+        self.session_id.set(ai_session_id);
+        self.plain.set(plain_text.is_some());
+        self.composing.set(asking);
+        self.can_follow.set(false);
+        unsafe {
+            set_text_synced(GetDlgItem(hwnd, QUESTION), "", self);
+            if let Some(text) = plain_text {
+                set_text(GetDlgItem(hwnd, STATUS), "已完成");
+                set_text_synced(GetDlgItem(hwnd, BODY), &text, self);
+                *self.copy_text.borrow_mut() = text;
+            } else {
+                set_text(GetDlgItem(hwnd, STATUS), "正在请求 AI 服务…");
+                set_text_synced(GetDlgItem(hwnd, BODY), "", self);
+                self.copy_text.borrow_mut().clear();
+            }
+        }
+        self.layout(hwnd);
+        self.controls(hwnd);
+        if ai_session_id.is_some() {
+            self.sync(hwnd);
+        }
     }
 
     fn controls(&self, hwnd: HWND) {
@@ -377,7 +794,9 @@ impl WindowState {
             EnableWindow(
                 follow,
                 i32::from(
-                    !self.plain && self.can_follow.get() && (!self.composing.get() || has_question),
+                    !self.plain.get()
+                        && self.can_follow.get()
+                        && (!self.composing.get() || has_question),
                 ),
             );
             InvalidateRect(follow, null(), 0);
@@ -391,9 +810,9 @@ impl WindowState {
         }
     }
 
-    fn choose_target(&self, hwnd: HWND, index: usize) {
+    fn choose_target(&self, hwnd: HWND, index: usize) -> bool {
         if index >= TARGET_ROWS as usize {
-            return;
+            return false;
         }
         let changed = self.target.replace(index) != index;
         let label = target_label(index as i32);
@@ -407,6 +826,7 @@ impl WindowState {
                 InvalidateRect(GetDlgItem(hwnd, TARGET), null(), 0);
             }
         }
+        changed
     }
 
     fn open_target_list(&self, hwnd: HWND) {
@@ -420,7 +840,9 @@ impl WindowState {
                 return;
             }
         }
-        let width = (rect.right - rect.left).max(1);
+        // The compact header button is narrower than the language labels, so
+        // give the popup list a comfortable minimum width anchored at its left.
+        let width = (rect.right - rect.left).max(self.px(140));
         let row_h = self.px(TARGET_ITEM_H);
         let pad = self.px(TARGET_PAD);
         let height = row_h * TARGET_ROWS + pad * 2;
@@ -499,26 +921,45 @@ impl WindowState {
         let Some((code, _)) = language_at(selected) else {
             return;
         };
-        let Some(draft) = self.pending.borrow().clone() else {
+        let Some(draft) = self
+            .translation_draft
+            .borrow()
+            .clone()
+            .or_else(|| self.pending.borrow().clone())
+        else {
             return;
         };
+        let draft = draft.with_selection(&self.source_text.borrow());
+        // Detach the previous session so stale streaming notifications cannot
+        // overwrite the newly requested translation.
+        self.session_id.set(None);
+        self.revision.borrow_mut().take();
+        self.output_dirty.set(false);
+        self.transcript.borrow_mut().clear();
+        self.current_question.borrow_mut().clear();
+        self.can_follow.set(false);
+        self.composing.set(false);
         match draft.send_translation(code, &self.engine, self.history.as_ref()) {
             Ok(id) => {
                 self.session_id.set(Some(id));
-                self.pending.borrow_mut().take();
+                self.translation_started.set(true);
                 unsafe {
-                    set_text(GetDlgItem(hwnd, BODY), "");
+                    set_text_synced(GetDlgItem(hwnd, BODY), "", self);
                     set_text(GetDlgItem(hwnd, STATUS), "正在请求 AI 服务…");
                 }
                 self.layout(hwnd);
+                self.controls(hwnd);
                 unsafe { SetFocus(GetDlgItem(hwnd, BODY)) };
             }
-            Err(error) => unsafe { set_text(GetDlgItem(hwnd, STATUS), error.message) },
+            Err(error) => {
+                self.controls(hwnd);
+                unsafe { set_text(GetDlgItem(hwnd, STATUS), error.message) };
+            }
         }
     }
 
     fn follow_up(&self, hwnd: HWND) {
-        if self.plain || !self.can_follow.get() {
+        if self.plain.get() || !self.can_follow.get() {
             return;
         }
         let entry = unsafe { GetDlgItem(hwnd, QUESTION) };
@@ -543,7 +984,10 @@ impl WindowState {
                 .map(|()| id)
                 .map_err(ActionError::from_ai_start)
         } else if let Some(draft) = self.pending.borrow().as_ref() {
-            draft.send_question(question, &self.engine, self.history.as_ref())
+            let source = self.source_text.borrow().clone();
+            draft
+                .with_selection(&source)
+                .send_question(question, &self.engine, self.history.as_ref())
         } else {
             return;
         };
@@ -552,7 +996,7 @@ impl WindowState {
                 self.session_id.set(Some(id));
                 self.pending.borrow_mut().take();
                 self.can_follow.set(false);
-                if let Some(snapshot) = previous.filter(|s| {
+                if let Some(_snapshot) = previous.filter(|s| {
                     s.status == SessionStatus::Completed && !s.content.trim().is_empty()
                 }) {
                     // Keep a readable local transcript bounded separately from the API context.
@@ -565,7 +1009,8 @@ impl WindowState {
                         history.push_str(&question);
                         history.push_str("\n\nAI：");
                     }
-                    history.push_str(&snapshot.content);
+                    // Use the current (possibly user-edited) output text.
+                    history.push_str(&unsafe { read_text(GetDlgItem(hwnd, BODY)) });
                     if history.chars().count() > 160_000 {
                         let suffix = history
                             .char_indices()
@@ -651,7 +1096,6 @@ impl Drop for WindowState {
 pub struct ResultPopup {
     hwnd: HWND,
     data: Box<WindowState>,
-    revision: Option<Revision>,
 }
 
 impl ResultPopup {
@@ -663,6 +1107,7 @@ impl ResultPopup {
         engine: Arc<AiEngine>,
         history: Option<Arc<HistoryHandle>>,
         source_window: Option<isize>,
+        rerun: Option<RerunHook>,
     ) -> Result<Self, String> {
         let source_window = source_window.or_else(crate::platform::foreground_window);
         let instance = register_class()?;
@@ -690,38 +1135,70 @@ impl ResultPopup {
             screen.y - height - px(14)
         }
         .clamp(work.top, (work.bottom - height).max(work.top));
+        let source = match &request {
+            ResultRequest::Session { source, .. } | ResultRequest::Text { source, .. } => {
+                source.clone()
+            }
+            ResultRequest::PendingPrompt(draft) => draft.source().to_owned(),
+        };
         let (session_id, pending, plain_text) = match request {
-            ResultRequest::Session(id) => (Some(id), None, None),
+            ResultRequest::Session { id, .. } => (Some(id), None, None),
             ResultRequest::PendingPrompt(draft) => (None, Some(draft), None),
-            ResultRequest::Text(text) => (None, None, Some(text)),
+            ResultRequest::Text { text, .. } => (None, None, Some(text)),
         };
         let plain = plain_text.is_some();
         let asking = !plain && pending.as_ref().is_some_and(|draft| draft.is_question());
+        let translation = title == "翻译"
+            || pending
+                .as_ref()
+                .is_some_and(|draft| draft.chooses_translation_target());
+        let translation_draft = if translation { pending.clone() } else { None };
         let palette = PopupPalette::current();
+        let ui_font = make_font(px(13));
+        let body_font = make_font(px(settings.popup_font_size.clamp(12, 18) as i32));
+        let source_single_h = (font_line_height(ui_font) + px(4)).clamp(px(18), px(30));
+        let field_radius = px(
+            settings
+                .effective_popup_corner_radius()
+                .clamp(0, POPUP_CORNER_RADIUS_MAX) as i32,
+        );
         let data = Box::new(WindowState {
             palette,
             engine,
             history,
+            rerun,
             session_id: Cell::new(session_id),
             pending: RefCell::new(pending),
             source_window,
-            plain,
+            plain: Cell::new(plain),
+            translation: Cell::new(translation),
+            translation_started: Cell::new(false),
+            translation_draft: RefCell::new(translation_draft),
             target: Cell::new(0),
             target_list: Cell::new(null_mut()),
             pinned: Cell::new(false),
             composing: Cell::new(asking),
             can_follow: Cell::new(asking),
             submitting: Cell::new(false),
+            source_text: RefCell::new(source),
+            source_expanded: Cell::new(false),
+            output_dirty: Cell::new(false),
+            syncing: Cell::new(false),
+            revision: RefCell::new(None),
             copy_text: RefCell::new(String::new()),
             transcript: RefCell::new(String::new()),
             current_question: RefCell::new(String::new()),
             tooltip: null_mut(),
             panel: unsafe { CreateSolidBrush(palette.frame) },
             field: unsafe { CreateSolidBrush(palette.surface) },
-            ui_font: make_font(px(13)),
-            body_font: make_font(px(settings.popup_font_size.clamp(12, 18) as i32)),
+            ui_font,
+            body_font,
+            x,
+            y,
             width,
-            height,
+            expanded_height: (work.bottom - y).min(px(400)).max(px(274)),
+            source_single_h,
+            field_radius,
             scale,
         });
         let hwnd = unsafe {
@@ -743,11 +1220,7 @@ impl ResultPopup {
         if hwnd.is_null() {
             return Err(window_error("CreateWindowExW"));
         }
-        let mut popup = Self {
-            hwnd,
-            data,
-            revision: None,
-        };
+        let mut popup = Self { hwnd, data };
         let create = |id, class: &str, label: &str, style, edge| unsafe {
             CreateWindowExW(
                 edge,
@@ -772,7 +1245,23 @@ impl ResultPopup {
             BODY,
             "EDIT",
             "",
-            WS_TABSTOP | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32,
+            WS_TABSTOP | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
+            0,
+        );
+        // Collapsed and expanded states use separate EDITs because ES_MULTILINE
+        // cannot be toggled reliably after creation.
+        let source_single = create(
+            SOURCE_SINGLE,
+            "EDIT",
+            "",
+            WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            0,
+        );
+        let source = create(
+            SOURCE,
+            "EDIT",
+            "",
+            WS_TABSTOP | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
             0,
         );
         let question = create(QUESTION, "EDIT", "", WS_TABSTOP | ES_AUTOHSCROLL as u32, 0);
@@ -780,8 +1269,12 @@ impl ResultPopup {
         let ui = [
             button(PIN, "固定"),
             button(CLOSE, "关闭"),
+            button(RERUN, ""),
+            button(SOURCE_TOGGLE, ""),
             title,
             status,
+            source_single,
+            source,
             body,
             button(COPY, "复制结果"),
             button(INSERT, "插入结果"),
@@ -840,6 +1333,10 @@ impl ResultPopup {
             }
             let margins = px(9) as LPARAM;
             SendMessageW(body, EM_SETMARGINS, 3, margins | margins << 16);
+            let source_margins = px(6) as LPARAM;
+            for edit in [source_single, source] {
+                SendMessageW(edit, EM_SETMARGINS, 3, source_margins | source_margins << 16);
+            }
             let question_margins = px(8) as LPARAM;
             SendMessageW(
                 question,
@@ -869,27 +1366,37 @@ impl ResultPopup {
                     let _ = BODY_ORIGINAL.set(previous);
                 }
             }
+            for edit in [source_single, source] {
+                if !edit.is_null() {
+                    let previous = SetWindowLongPtrW(
+                        edit,
+                        GWLP_WNDPROC,
+                        source_subclass_proc as *const () as usize as isize,
+                    );
+                    if previous != 0 {
+                        let _ = SOURCE_ORIGINAL.set(previous);
+                    }
+                }
+            }
             popup.data.tooltip = create_tooltips(hwnd, instance, scale);
             apply_tooltip_palette(popup.data.tooltip, palette);
+            let initial_source = popup.data.source_text.borrow().clone();
+            for edit in [source_single, source] {
+                set_text_synced(edit, &initial_source, &popup.data);
+            }
             EnableWindow(GetDlgItem(hwnd, COPY), 0);
             EnableWindow(GetDlgItem(hwnd, INSERT), 0);
             if let Some(text) = plain_text {
                 set_text(status, "已完成");
-                set_text(body, &text);
+                set_text_synced(body, &text, &popup.data);
                 *popup.data.copy_text.borrow_mut() = text;
                 EnableWindow(GetDlgItem(hwnd, COPY), 1);
                 EnableWindow(GetDlgItem(hwnd, INSERT), 1);
             }
-            if let Some(draft) = popup.data.pending.borrow().as_ref() {
-                set_text(
-                    status,
-                    if asking {
-                        "待提问 · 输入问题后发送"
-                    } else {
-                        "待翻译原文 · 选择目标语言后发送"
-                    },
-                );
-                set_text(body, draft.source());
+            if asking {
+                set_text(status, "待提问 · 输入问题后发送");
+            } else if popup.data.pending.borrow().is_some() {
+                set_text(status, "待翻译原文 · 选择目标语言后发送");
             }
             let radius = px(settings
                 .effective_popup_corner_radius()
@@ -929,6 +1436,8 @@ impl ResultPopup {
                 SetFocus(question);
             } else if plain {
                 SetFocus(body);
+            } else {
+                SetFocus(source_single);
             }
         }
         Ok(popup)
@@ -989,88 +1498,7 @@ impl ResultPopup {
     }
 
     pub fn sync(&mut self) {
-        let Some(id) = self.data.session_id.get() else {
-            return;
-        };
-        if let Some(snapshot) = self.data.engine.snapshot(id) {
-            self.render(&snapshot);
-        } else {
-            self.data.can_follow.set(false);
-            unsafe {
-                set_text(
-                    GetDlgItem(self.hwnd, STATUS),
-                    "结果已不可用，请重新运行此动作。",
-                );
-            }
-            self.data.controls(self.hwnd);
-        }
-    }
-
-    fn render(&mut self, snapshot: &SessionSnapshot) {
-        let revision = Revision {
-            generation: snapshot.generation,
-            status: snapshot.status,
-            attempt: snapshot.attempt,
-            chunks: snapshot.chunks,
-        };
-        if self.revision.as_ref() == Some(&revision) {
-            return;
-        }
-        let (status, result, copyable) = display(snapshot);
-        let mut rendered = self.data.transcript.borrow().clone();
-        let question = self.data.current_question.borrow();
-        if !question.is_empty() {
-            if !rendered.is_empty() {
-                rendered.push_str("\n\n");
-            }
-            rendered.push_str(&question);
-            if !result.is_empty() {
-                rendered.push_str("\n\nAI：");
-            }
-        }
-        rendered.push_str(result);
-        let previous = self.revision.as_ref();
-        let new_turn = previous.is_some_and(|prev| prev.generation != revision.generation);
-        unsafe {
-            let body = GetDlgItem(self.hwnd, BODY);
-            let mut start = 0u32;
-            let mut end = 0u32;
-            SendMessageW(
-                body,
-                EM_GETSEL,
-                &mut start as *mut u32 as WPARAM,
-                &mut end as *mut u32 as LPARAM,
-            );
-            let line = SendMessageW(body, EM_GETFIRSTVISIBLELINE, 0, 0) as i32;
-            let (before_first, before_lines, before_visible) = text_view_metrics(body);
-            let at_bottom = before_first + before_visible >= before_lines;
-            set_text(GetDlgItem(self.hwnd, STATUS), status);
-            set_text(body, &rendered);
-            if !question.is_empty() && (new_turn || (at_bottom && start == end)) {
-                SendMessageW(body, WM_VSCROLL, SB_BOTTOM as WPARAM, 0);
-                let (after_first, after_lines, after_visible) = text_view_metrics(body);
-                if after_first + after_visible < after_lines {
-                    SendMessageW(body, EM_LINESCROLL, 0, after_lines as LPARAM);
-                }
-            } else if previous.is_some() {
-                SendMessageW(body, EM_SETSEL, start as WPARAM, end as LPARAM);
-                let current = SendMessageW(body, EM_GETFIRSTVISIBLELINE, 0, 0) as i32;
-                SendMessageW(body, EM_LINESCROLL, 0, (line - current) as LPARAM);
-            }
-            invalidate_scroll(self.hwnd);
-            *self.data.copy_text.borrow_mut() = if copyable {
-                result.to_owned()
-            } else {
-                String::new()
-            };
-            EnableWindow(GetDlgItem(self.hwnd, COPY), i32::from(copyable));
-            EnableWindow(GetDlgItem(self.hwnd, INSERT), i32::from(copyable));
-            let can_follow = (snapshot.status == SessionStatus::Completed && copyable)
-                || (snapshot.status != SessionStatus::Streaming && !question.is_empty());
-            self.data.can_follow.set(can_follow);
-            self.data.controls(self.hwnd);
-        }
-        self.revision = Some(revision);
+        self.data.sync(self.hwnd);
     }
 
     #[cfg(test)]
@@ -1118,6 +1546,11 @@ impl ResultPopup {
     }
 
     #[cfg(test)]
+    pub fn test_retranslate(&self) {
+        unsafe { SendMessageW(self.hwnd, WM_RETRANSLATE, 0, 0) };
+    }
+
+    #[cfg(test)]
     pub fn test_ask(&self, question: &str) {
         if !self.data.composing.get() {
             self.test_command(FOLLOW_UP, 0);
@@ -1137,6 +1570,60 @@ impl ResultPopup {
                 GetDlgItem(self.hwnd, id) as LPARAM,
             );
         }
+    }
+
+    #[cfg(test)]
+    pub fn test_source_text(&self) -> String {
+        unsafe { read_text(self.data.active_source(self.hwnd)) }
+    }
+
+    #[cfg(test)]
+    pub fn test_copy_text(&self) -> String {
+        self.data.copy_text.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub fn test_output_dirty(&self) -> bool {
+        self.data.output_dirty.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_source_expanded(&self) -> bool {
+        self.data.source_expanded.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_set_source(&self, value: &str) {
+        let edit = self.data.active_source(self.hwnd);
+        unsafe {
+            set_text(edit, value);
+        }
+        self.test_command(
+            if self.data.source_expanded.get() {
+                SOURCE
+            } else {
+                SOURCE_SINGLE
+            },
+            EN_CHANGE,
+        );
+    }
+
+    #[cfg(test)]
+    pub fn test_set_body(&self, value: &str) {
+        unsafe {
+            set_text(GetDlgItem(self.hwnd, BODY), value);
+        }
+        self.test_command(BODY, EN_CHANGE);
+    }
+
+    #[cfg(test)]
+    pub fn test_toggle_source(&self) {
+        self.test_command(SOURCE_TOGGLE, BN_CLICKED);
+    }
+
+    #[cfg(test)]
+    pub fn test_rerun(&self) {
+        self.test_command(RERUN, BN_CLICKED);
     }
 }
 
@@ -1175,6 +1662,49 @@ fn work_area(screen: POINT) -> RECT {
                 bottom: GetSystemMetrics(SM_CYSCREEN),
                 ..Default::default()
             }
+        }
+    }
+}
+
+fn font_line_height(font: HFONT) -> i32 {
+    unsafe {
+        let dc = GetDC(null_mut());
+        if dc.is_null() {
+            return 16;
+        }
+        let previous = if font.is_null() {
+            null_mut()
+        } else {
+            SelectObject(dc, font as HGDIOBJ)
+        };
+        let mut metrics = TEXTMETRICW::default();
+        let height = if GetTextMetricsW(dc, &mut metrics) != 0 {
+            (metrics.tmHeight + metrics.tmExternalLeading).max(1)
+        } else {
+            16
+        };
+        if !previous.is_null() {
+            SelectObject(dc, previous);
+        }
+        ReleaseDC(null_mut(), dc);
+        height
+    }
+}
+
+/// Clips an editable text field to a rounded rectangle matching the popup's
+/// configured corner radius, so both its background and text follow the curve.
+fn apply_field_region(edit: HWND, width: i32, height: i32, radius: i32) {
+    unsafe {
+        if edit.is_null() || width <= 0 || height <= 0 {
+            return;
+        }
+        let region = if radius > 0 {
+            CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2)
+        } else {
+            CreateRectRgn(0, 0, width + 1, height + 1)
+        };
+        if !region.is_null() && SetWindowRgn(edit, region, 0) == 0 {
+            DeleteObject(region);
         }
     }
 }
@@ -1323,12 +1853,17 @@ unsafe extern "system" fn window_proc(
         WM_CLOSE => unsafe {
             state.dismiss_target_list();
             state.pending.borrow_mut().take();
+            state.translation_draft.borrow_mut().take();
             if !state.tooltip.is_null() {
                 SendMessageW(state.tooltip, TTM_POP, 0, 0);
             }
             ShowWindow(hwnd, SW_HIDE);
+            state.syncing.set(true);
+            set_text(GetDlgItem(hwnd, SOURCE_SINGLE), "");
+            set_text(GetDlgItem(hwnd, SOURCE), "");
             set_text(GetDlgItem(hwnd, BODY), "");
             set_text(GetDlgItem(hwnd, QUESTION), "");
+            state.syncing.set(false);
             0
         },
         WM_ACTIVATE if (wparam & 0xffff) as u32 == WA_INACTIVE => {
@@ -1343,12 +1878,20 @@ unsafe extern "system" fn window_proc(
             };
             ScreenToClient(hwnd, &mut point);
             if result == HTCLIENT as LRESULT && point.y >= 0 && point.y < state.px(42) {
-                let pin_left = state.px(INSET);
-                let pin_right = pin_left + state.px(HEADER_BUTTON_W);
-                let close_right = state.width - state.px(INSET);
-                let close_left = close_right - state.px(HEADER_BUTTON_W);
-                if !(pin_left..pin_right).contains(&point.x)
-                    && !(close_left..close_right).contains(&point.x)
+                let pad = state.px(INSET);
+                let header_w = state.px(HEADER_BUTTON_W);
+                let pin_range = pad..pad + header_w;
+                let close_right = state.width - pad;
+                let close_range = close_right - header_w..close_right;
+                let rerun_range = if state.rerun.is_some() {
+                    let gap = state.px(8);
+                    close_range.start - gap - header_w..close_range.start - gap
+                } else {
+                    0..0
+                };
+                if !pin_range.contains(&point.x)
+                    && !close_range.contains(&point.x)
+                    && !rerun_range.contains(&point.x)
                 {
                     return HTCAPTION as LRESULT;
                 }
@@ -1361,11 +1904,32 @@ unsafe extern "system" fn window_proc(
             FillRect(wparam as HDC, &rect, state.panel);
             1
         },
+        WM_PAINT => unsafe {
+            let mut paint = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut paint);
+            if !dc.is_null() {
+                let pad = state.px(INSET);
+                let top = state.px(73);
+                let source_h = state.source_height();
+                let bar = RECT {
+                    left: pad,
+                    top: top + state.px(2),
+                    right: pad + state.px(3),
+                    bottom: top + source_h - state.px(2),
+                };
+                fill_rounded_rect(dc, &bar, state.px(2), state.palette.accent, None);
+                EndPaint(hwnd, &paint);
+            }
+            0
+        },
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => unsafe {
             let palette = state.palette;
             let dc = wparam as HDC;
             let child = lparam as HWND;
-            let field = child == GetDlgItem(hwnd, BODY) || child == GetDlgItem(hwnd, QUESTION);
+            let field = child == GetDlgItem(hwnd, SOURCE_SINGLE)
+                || child == GetDlgItem(hwnd, SOURCE)
+                || child == GetDlgItem(hwnd, BODY)
+                || child == GetDlgItem(hwnd, QUESTION);
             SetTextColor(
                 dc,
                 if child == GetDlgItem(hwnd, STATUS) {
@@ -1393,6 +1957,11 @@ unsafe extern "system" fn window_proc(
             draw_button(state, item);
             1
         },
+        WM_RETRANSLATE if state.footer_target() => {
+            state.dismiss_target_list();
+            state.start_translation(hwnd);
+            0
+        }
         WM_COMMAND if lparam != 0 => {
             let id = (wparam & 0xffff) as i32;
             let event = (wparam >> 16) as u32;
@@ -1407,6 +1976,25 @@ unsafe extern "system" fn window_proc(
             }
             if id == QUESTION && event == EN_CHANGE {
                 state.controls(hwnd);
+                return 0;
+            }
+            if (id == SOURCE || id == SOURCE_SINGLE) && event == EN_CHANGE {
+                if !state.syncing.get() {
+                    *state.source_text.borrow_mut() = read_text(lparam as HWND);
+                    state.layout_source(hwnd);
+                }
+                return 0;
+            }
+            if id == BODY && event == EN_CHANGE {
+                if !state.syncing.get() {
+                    state.output_dirty.set(true);
+                    let text = read_text(lparam as HWND);
+                    *state.copy_text.borrow_mut() = text.clone();
+                    let available = !text.is_empty();
+                    EnableWindow(GetDlgItem(hwnd, COPY), i32::from(available));
+                    EnableWindow(GetDlgItem(hwnd, INSERT), i32::from(available));
+                    invalidate_scroll(hwnd);
+                }
                 return 0;
             }
             if event != BN_CLICKED
@@ -1444,6 +2032,11 @@ unsafe extern "system" fn window_proc(
                 CLOSE => unsafe {
                     SendMessageW(hwnd, WM_CLOSE, 0, 0);
                 },
+                SOURCE_TOGGLE => state.toggle_source_expanded(hwnd),
+                RERUN if state.rerun.is_some() && !state.submitting.replace(true) => {
+                    state.rerun_now(hwnd);
+                    state.submitting.set(false);
+                }
                 COPY => {
                     let text = state.copy_text.borrow();
                     if !text.is_empty() {
@@ -1849,7 +2442,41 @@ unsafe extern "system" fn body_subclass_proc(
     result
 }
 
+unsafe extern "system" fn source_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_MOUSEWHEEL {
+        let delta = ((wparam >> 16) & 0xffff) as i16 as i32;
+        let lines = wheel_lines(delta).abs().min(8);
+        let parent = unsafe { GetParent(hwnd) };
+        let expanded = unsafe {
+            (GetWindowLongPtrW(parent, GWLP_USERDATA) as *const WindowState)
+                .as_ref()
+                .is_some_and(|state| state.source_expanded.get())
+        };
+        if lines > 0 {
+            unsafe {
+                if expanded {
+                    SendMessageW(hwnd, EM_LINESCROLL, 0, wheel_lines(delta) as LPARAM);
+                } else {
+                    let direction = if delta > 0 { SB_LINELEFT } else { SB_LINERIGHT };
+                    for _ in 0..lines {
+                        SendMessageW(hwnd, WM_HSCROLL, direction as WPARAM, 0);
+                    }
+                    SendMessageW(hwnd, EM_SCROLLCARET, 0, 0);
+                }
+            }
+        }
+        return 0;
+    }
+    call_original(&SOURCE_ORIGINAL, hwnd, msg, wparam, lparam)
+}
+
 const WM_TARGET_DISMISS: u32 = WM_APP + 0x41;
+const WM_RETRANSLATE: u32 = WM_APP + 0x42;
 const KEY_ESCAPE: WPARAM = 0x1b;
 const KEY_RETURN: WPARAM = 0x0d;
 const KEY_UP: WPARAM = 0x26;
@@ -2054,7 +2681,10 @@ unsafe extern "system" fn target_list_proc(
             if let Some(owner) = unsafe { target_list_owner(state) } {
                 let row = target_row_at(owner, y);
                 if row >= 0 {
-                    owner.choose_target(state.owner, row as usize);
+                    let changed = owner.choose_target(state.owner, row as usize);
+                    if changed && owner.footer_target() {
+                        unsafe { PostMessageW(state.owner, WM_RETRANSLATE, 0, 0) };
+                    }
                     unsafe {
                         PostMessageW(hwnd, WM_TARGET_DISMISS, 0, 0);
                     }
@@ -2092,7 +2722,10 @@ unsafe extern "system" fn target_list_proc(
                             state.hover
                         };
                         if (0..TARGET_ROWS).contains(&row) {
-                            owner.choose_target(state.owner, row as usize);
+                            let changed = owner.choose_target(state.owner, row as usize);
+                            if changed && owner.footer_target() {
+                                unsafe { PostMessageW(state.owner, WM_RETRANSLATE, 0, 0) };
+                            }
                             unsafe {
                                 PostMessageW(hwnd, WM_TARGET_DISMISS, 0, 0);
                             }
@@ -2145,12 +2778,26 @@ unsafe fn create_tooltips(hwnd: HWND, instance: HINSTANCE, scale: f64) -> HWND {
         let empty = [0u16];
         let _ = SetWindowTheme(tip, empty.as_ptr(), empty.as_ptr());
         SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, scaled(scale, 280) as LPARAM);
-        for id in [PIN, CLOSE, COPY, INSERT, FOLLOW_UP, TRANSLATE] {
+        for id in [
+            PIN,
+            CLOSE,
+            RERUN,
+            SOURCE_TOGGLE,
+            COPY,
+            INSERT,
+            FOLLOW_UP,
+            TRANSLATE,
+        ] {
             let target = GetDlgItem(hwnd, id);
             if target.is_null() {
                 continue;
             }
-            let mut text = wide(&read_text(target));
+            let caption: String = match id {
+                RERUN => "按当前原文重新运行".into(),
+                SOURCE_TOGGLE => "展开全部原文".into(),
+                _ => read_text(target),
+            };
+            let mut text = wide(&caption);
             let mut info = tooltip_info(target, hwnd, &mut text);
             SendMessageW(
                 tip,
@@ -2172,6 +2819,23 @@ fn apply_tooltip_palette(hwnd: HWND, palette: PopupPalette) {
     }
 }
 
+unsafe fn set_tooltip_text(state: &WindowState, target: HWND, caption: &str) {
+    if state.tooltip.is_null() || target.is_null() {
+        return;
+    }
+    unsafe {
+        let parent = GetParent(target);
+        let mut text = wide(caption);
+        let mut info = tooltip_info(target, parent, &mut text);
+        SendMessageW(
+            state.tooltip,
+            TTM_UPDATETIPTEXTW,
+            0,
+            &mut info as *mut TTTOOLINFOW as LPARAM,
+        );
+    }
+}
+
 unsafe fn set_button_caption(state: &WindowState, hwnd: HWND, id: i32, caption: &str) {
     unsafe {
         let target = GetDlgItem(hwnd, id);
@@ -2179,18 +2843,16 @@ unsafe fn set_button_caption(state: &WindowState, hwnd: HWND, id: i32, caption: 
             return;
         }
         set_text(target, caption);
-        if !state.tooltip.is_null() {
-            let mut text = wide(caption);
-            let mut info = tooltip_info(target, hwnd, &mut text);
-            SendMessageW(
-                state.tooltip,
-                TTM_UPDATETIPTEXTW,
-                0,
-                &mut info as *mut TTTOOLINFOW as LPARAM,
-            );
-        }
+        set_tooltip_text(state, target, caption);
         InvalidateRect(target, null(), 0);
     }
+}
+
+/// Writes to an editable control without marking the user's output as edited.
+unsafe fn set_text_synced(hwnd: HWND, text: &str, state: &WindowState) {
+    state.syncing.set(true);
+    set_text(hwnd, text);
+    state.syncing.set(false);
 }
 
 unsafe fn fill_rect_color(dc: HDC, rect: &RECT, color: u32) {
@@ -2328,6 +2990,7 @@ unsafe fn draw_target_field(state: &WindowState, item: &DRAWITEMSTRUCT) {
     let open = !state.target_list.get().is_null();
     let active = focused || open;
     let selected = state.target.get() as i32;
+    let compact = state.footer_target();
     unsafe {
         FillRect(dc, &item.rcItem, state.panel);
         fill_rounded_rect(
@@ -2346,8 +3009,8 @@ unsafe fn draw_target_field(state: &WindowState, item: &DRAWITEMSTRUCT) {
             }),
         );
         let text_rect = RECT {
-            left: item.rcItem.left + state.px(11),
-            right: item.rcItem.right - state.px(32),
+            left: item.rcItem.left + state.px(if compact { 8 } else { 11 }),
+            right: item.rcItem.right - state.px(if compact { 24 } else { 32 }),
             ..item.rcItem
         };
         draw_label(
@@ -2355,15 +3018,15 @@ unsafe fn draw_target_field(state: &WindowState, item: &DRAWITEMSTRUCT) {
             dc,
             target_label(selected),
             text_rect,
-            if selected > 0 {
+            if active || selected > 0 {
                 palette.text
             } else {
                 palette.muted
             },
             true,
         );
-        let side = state.px(14);
-        let left = item.rcItem.right - state.px(10) - side;
+        let side = state.px(if compact { 12 } else { 14 });
+        let left = item.rcItem.right - state.px(if compact { 6 } else { 10 }) - side;
         let top = item.rcItem.top + (item.rcItem.bottom - item.rcItem.top - side) / 2;
         draw_icon(
             dc,
@@ -2393,11 +3056,19 @@ unsafe fn draw_button(state: &WindowState, button: &DRAWITEMSTRUCT) {
     let disabled = button.itemState & ODS_DISABLED != 0;
     let focused = button.itemState & ODS_FOCUS != 0;
     let down = button.itemState & ODS_SELECTED != 0;
-    let secondary = id == PIN || id == CLOSE;
+    let secondary = id == PIN || id == CLOSE || id == RERUN || id == SOURCE_TOGGLE;
     let composing = state.composing.get();
     let icon = match id {
         PIN => PopupIcon::Pin,
         CLOSE => PopupIcon::Close,
+        RERUN => PopupIcon::Rerun,
+        SOURCE_TOGGLE => {
+            if state.source_expanded.get() {
+                PopupIcon::ChevronUp
+            } else {
+                PopupIcon::Chevron
+            }
+        }
         COPY => PopupIcon::Copy,
         INSERT => PopupIcon::Insert,
         TRANSLATE => PopupIcon::Translate,
@@ -2515,6 +3186,13 @@ pub fn handle_dialog_key(message: &MSG) -> bool {
         }
         if let Some(state) = (GetWindowLongPtrW(root, GWLP_USERDATA) as *const WindowState).as_ref()
         {
+            if message.hwnd == GetDlgItem(root, SOURCE)
+                && message.wParam == KEY_RETURN
+                && GetKeyState(VK_CONTROL.into()) < 0
+            {
+                state.toggle_source_expanded(root);
+                return true;
+            }
             if message.wParam == KEY_ESCAPE {
                 if state.dismiss_target_list() {
                     return true;
@@ -2628,6 +3306,106 @@ mod tests {
 
     #[test]
     #[ignore = "opens a native result popup; run explicitly on an interactive desktop"]
+    fn popup_edits_source_and_output_and_reruns_with_edited_source() {
+        use crate::ai::EngineConfig;
+        use rustytext_core::model::ConfigFile;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let log =
+            std::env::temp_dir().join(format!("rustytext-popup-rerun-{}.log", std::process::id()));
+        let engine = Arc::new(AiEngine::with_config(
+            Arc::new(ConfigFile::default()),
+            log,
+            Arc::new(|| {}),
+            EngineConfig::default(),
+        ));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(String::new()));
+        let hook_calls = Arc::clone(&calls);
+        let hook_seen = Arc::clone(&seen);
+        let rerun: RerunHook = Arc::new(move |source: &str| {
+            hook_calls.fetch_add(1, Ordering::Relaxed);
+            *hook_seen.lock().unwrap() = source.to_owned();
+            Ok(ActionReport {
+                popup_text: Some(format!("重跑结果：{source}")),
+                ..Default::default()
+            })
+        });
+        let popup = ResultPopup::open(
+            ResultRequest::Text {
+                text: "初始输出".into(),
+                source: "初始原文".into(),
+            },
+            "测试动作",
+            Point::new(160.0, 80.0),
+            &Settings::default(),
+            engine,
+            None,
+            None,
+            Some(rerun),
+        )
+        .unwrap();
+        assert_eq!(popup.test_source_text(), "初始原文");
+        assert_eq!(popup.test_texts().1, "初始输出");
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        unsafe {
+            // All editable fields are clipped to the configured round region.
+            for id in [SOURCE_SINGLE, BODY, QUESTION] {
+                let region = CreateRectRgn(0, 0, 0, 0);
+                assert!(!region.is_null());
+                assert_ne!(
+                    GetWindowRgn(GetDlgItem(popup.hwnd, id), region),
+                    0,
+                    "editable field {id} has no round region"
+                );
+                assert!(
+                    GetRegionData(region, 0, null_mut())
+                        > (size_of::<RGNDATA>() + size_of::<RECT>()) as u32,
+                    "editable field {id} region is not rounded"
+                );
+                DeleteObject(region);
+            }
+            // The collapsed source EDIT is vertically centered on the accent bar.
+            let mut popup_rect = RECT::default();
+            let mut single_rect = RECT::default();
+            let mut body_rect = RECT::default();
+            assert_ne!(GetWindowRect(popup.hwnd, &mut popup_rect), 0);
+            assert_ne!(
+                GetWindowRect(GetDlgItem(popup.hwnd, SOURCE_SINGLE), &mut single_rect),
+                0
+            );
+            assert_ne!(GetWindowRect(GetDlgItem(popup.hwnd, BODY), &mut body_rect), 0);
+            let bar_center = popup_rect.top
+                + popup.data.px(73)
+                + popup.data.source_height() / 2;
+            assert_eq!((single_rect.top + single_rect.bottom) / 2, bar_center);
+            assert_eq!(body_rect.left, single_rect.left, "source and output boxes must align on the left");
+            assert_eq!(body_rect.right, single_rect.right, "source and output boxes must align on the right");
+        }
+
+        popup.test_set_source("修改后的原文");
+        assert_eq!(popup.data.source_text.borrow().as_str(), "修改后的原文");
+        popup.test_rerun();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(seen.lock().unwrap().as_str(), "修改后的原文");
+        assert_eq!(popup.test_texts().1, "重跑结果：修改后的原文");
+        assert_eq!(popup.test_copy_text(), "重跑结果：修改后的原文");
+        assert!(!popup.test_output_dirty());
+
+        popup.test_set_body("我手动改过的输出");
+        assert!(popup.test_output_dirty());
+        assert_eq!(popup.test_copy_text(), "我手动改过的输出");
+        assert_eq!(popup.test_texts().1, "我手动改过的输出");
+
+        popup.test_toggle_source();
+        assert!(popup.test_source_expanded());
+        popup.test_toggle_source();
+        assert!(!popup.test_source_expanded());
+        popup.test_close();
+    }
+
+    #[test]
+    #[ignore = "opens a native result popup; run explicitly on an interactive desktop"]
     fn translation_popup_toggles_and_dismisses_on_outside_press() {
         use crate::ai::EngineConfig;
         use rustytext_core::model::{ConfigFile, Prompt};
@@ -2651,6 +3429,7 @@ mod tests {
             Point::new(160.0, 80.0),
             &Settings::default(),
             engine,
+            None,
             None,
             None,
         )
@@ -2689,6 +3468,87 @@ mod tests {
             popup.on_pointer_press(outside);
             assert!(!popup.visible());
         }
+    }
+
+    #[test]
+    #[ignore = "opens a native result popup; run explicitly on an interactive desktop"]
+    fn translation_target_stays_switchable_in_footer_after_sending() {
+        use crate::ai::{mock, EngineConfig};
+        use rustytext_core::model::{ConfigFile, CustomProvider, Prompt};
+
+        let server = mock::MockServer::start(vec![
+            mock::MockResponse::sse(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"translated-en\"}}]}\n\ndata: [DONE]\n\n",
+            ),
+            mock::MockResponse::sse(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"translated-zh\"}}]}\n\ndata: [DONE]\n\n",
+            ),
+        ]);
+        let mut config = ConfigFile::default();
+        config.providers.push(CustomProvider {
+            name: "mock".into(),
+            base_url: server.base_url(),
+            api_key: "sk-test-secret".into(),
+        });
+        let engine = Arc::new(AiEngine::with_config(
+            Arc::new(config),
+            std::env::temp_dir().join(format!(
+                "rustytext-popup-translate-{}.log",
+                std::process::id()
+            )),
+            Arc::new(|| {}),
+            EngineConfig::default(),
+        ));
+        let draft = Arc::new(PendingPrompt::test_draft(
+            Prompt {
+                provider: "mock".into(),
+                model: "mock-model".into(),
+                choose_translation_target: true,
+                ..Default::default()
+            },
+            "Hello",
+        ));
+        let mut popup = ResultPopup::open(
+            ResultRequest::PendingPrompt(draft),
+            "翻译",
+            Point::new(160.0, 80.0),
+            &Settings::default(),
+            engine,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_ne!(unsafe { IsWindowVisible(GetDlgItem(popup.hwnd, TARGET)) }, 0);
+        popup.test_choose(NATURAL_CASES[0].0);
+        popup.test_translate();
+        assert!(popup.data.session_id.get().is_some());
+        assert_ne!(unsafe { IsWindowVisible(GetDlgItem(popup.hwnd, TARGET)) }, 0);
+        assert_eq!(unsafe { IsWindowVisible(GetDlgItem(popup.hwnd, TRANSLATE)) }, 0);
+        assert_ne!(unsafe { IsWindowVisible(GetDlgItem(popup.hwnd, COPY)) }, 0);
+        for _ in 0..40 {
+            popup.sync();
+            if popup.test_texts().1 == "translated-en" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(popup.test_texts().1, "translated-en");
+        let first_session = popup.data.session_id.get();
+        popup.test_choose(NATURAL_CASES[1].0);
+        popup.test_retranslate();
+        assert_ne!(popup.data.session_id.get(), first_session);
+        for _ in 0..40 {
+            popup.sync();
+            if popup.test_texts().1 == "translated-zh" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(popup.test_texts().1, "translated-zh");
+        assert_ne!(unsafe { IsWindowVisible(GetDlgItem(popup.hwnd, TARGET)) }, 0);
+        assert_eq!(unsafe { IsWindowVisible(GetDlgItem(popup.hwnd, TRANSLATE)) }, 0);
+        popup.test_close();
     }
 
     #[test]
@@ -2732,10 +3592,11 @@ mod tests {
             engine,
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(brush_color(popup.data.panel), colorref(0xf3f4f6));
-        assert_eq!(brush_color(popup.data.field), colorref(0xffffff));
+        assert_eq!(brush_color(popup.data.field), colorref(0xf8f9fb));
 
         assert!(popup.test_pin());
         let hwnd = popup.test_hwnd();
@@ -2868,6 +3729,7 @@ mod tests {
             Arc::clone(&engine),
             None,
             None,
+            None,
         )
         .unwrap();
         if unsafe { IsWindowVisible(popup.test_hwnd()) } == 0 {
@@ -2941,10 +3803,15 @@ mod tests {
             assert_ne!(IsWindowEnabled(GetDlgItem(popup.hwnd, TRANSLATE)), 0);
             assert!(popup.data.session_id.get().is_none());
 
-            let body = GetDlgItem(popup.hwnd, BODY);
-            let first = SendMessageW(body, EM_GETFIRSTVISIBLELINE, 0, 0);
-            SendMessageW(body, WM_MOUSEWHEEL, (-120i16 as u16 as WPARAM) << 16, 0);
-            assert!(SendMessageW(body, EM_GETFIRSTVISIBLELINE, 0, 0) > first);
+            popup.test_set_source(&selection);
+            popup.test_toggle_source();
+            assert!(popup.test_source_expanded());
+            let source = GetDlgItem(popup.hwnd, SOURCE);
+            assert_eq!(read_text(source), selection.replace('\n', "\r\n"));
+            assert_ne!(IsWindowVisible(GetDlgItem(popup.hwnd, SOURCE_TOGGLE)), 0);
+            let first = SendMessageW(source, EM_GETFIRSTVISIBLELINE, 0, 0);
+            SendMessageW(source, WM_MOUSEWHEEL, (-120i16 as u16 as WPARAM) << 16, 0);
+            assert!(SendMessageW(source, EM_GETFIRSTVISIBLELINE, 0, 0) > first);
         }
         eprintln!("saved screenshots under target/");
         drop(popup);

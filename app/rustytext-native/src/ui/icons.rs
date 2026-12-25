@@ -12,6 +12,8 @@ use gpui_kit::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppIcon {
     Check,
+    Circle,
+    RadioChecked,
     Plus,
     ArrowUp,
     ArrowDown,
@@ -34,6 +36,8 @@ pub enum AppIcon {
     GitHub,
     Globe,
     Window,
+    Sun,
+    Moon,
 }
 
 impl AppIcon {
@@ -43,6 +47,14 @@ impl AppIcon {
             Self::Check => include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/assets/icons/check.svg"
+            )),
+            Self::Circle => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/circle.svg"
+            )),
+            Self::RadioChecked => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/radio_checked.svg"
             )),
             Self::Plus => include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -131,6 +143,14 @@ impl AppIcon {
             Self::Window => include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/assets/icons/window.svg"
+            )),
+            Self::Sun => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/sun.svg"
+            )),
+            Self::Moon => include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/icons/moon.svg"
             )),
         }
     }

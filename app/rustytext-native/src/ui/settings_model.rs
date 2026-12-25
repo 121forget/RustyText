@@ -20,7 +20,7 @@ use rustytext_core::shortcut::{
 /// Navigation targets. `Home` is the shortcuts overview; the recognition and
 /// action definitions are split into two groups, mirroring the reference
 /// settings menu (custom recognitions / custom actions).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tab {
     Home,
     Models,
