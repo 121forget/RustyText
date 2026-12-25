@@ -38,7 +38,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
     GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -578,6 +579,7 @@ impl ToolbarController {
             title,
             anchor,
             &config.settings,
+            None,
         )
     }
 
@@ -1229,6 +1231,27 @@ fn entry_opens_group(entry: &ToolbarEntry) -> bool {
     entry.rule.action.starts_with(GROUP_MARK)
 }
 
+/// Right-clicking an action-group entry runs its first action directly.
+/// Nested groups resolve to their first runnable action, with a depth cap
+/// guarding against cyclic group references.
+fn first_runnable_group_entry(
+    config: &rustytext_core::model::ConfigFile,
+    entry: &ToolbarEntry,
+) -> Option<ToolbarEntry> {
+    if !entry_opens_group(entry) {
+        return None;
+    }
+    let mut current = entry.clone();
+    for _ in 0..8 {
+        if !entry_opens_group(&current) {
+            return Some(current);
+        }
+        let group_id = current.rule.action.trim_start_matches(GROUP_MARK);
+        current = group_actions(config, group_id).into_iter().next()?;
+    }
+    None
+}
+
 /// Whether `index` opens a secondary popup page ("more" or an action group).
 fn hit_is_trigger(state: &ToolbarWindowState, index: usize) -> bool {
     hit_is_more(state, index) || state.items.get(index).is_some_and(entry_opens_group)
@@ -1830,6 +1853,22 @@ unsafe extern "system" fn popup_wnd_proc(
             render_popup(state);
             0
         }
+        WM_RBUTTONDOWN => 0,
+        WM_RBUTTONUP => {
+            let (x, y) = (loword_x(lparam), hiword_y(lparam));
+            if let Some(index) = state.popup.item_rects.iter().position(|r| r.contains(x, y)) {
+                if let Some(entry) = state.popup.entries.get(index).cloned() {
+                    if let Some(first) = first_runnable_group_entry(&state.config.load(), &entry) {
+                        let toolbar_hwnd = state.popup.toolbar_hwnd as HWND;
+                        unsafe {
+                            execute_entry(toolbar_hwnd, state, first);
+                        }
+                        return 0;
+                    }
+                }
+            }
+            0
+        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
@@ -1946,6 +1985,19 @@ unsafe extern "system" fn toolbar_wnd_proc(
             }
             0
         }
+        // No context menu: right-clicking an action group runs its first action.
+        WM_RBUTTONDOWN => 0,
+        WM_RBUTTONUP => {
+            let (x, y) = (loword_x(lparam), hiword_y(lparam));
+            if let Some(index) = hit_test(state, x, y) {
+                if let Some(entry) = state.items.get(index).cloned() {
+                    if let Some(first) = first_runnable_group_entry(&state.config.load(), &entry) {
+                        execute_entry(hwnd, state, first);
+                    }
+                }
+            }
+            0
+        }
         WM_TIMER => {
             let id = wparam;
             if id == TIMER_AUTO_HIDE {
@@ -2008,6 +2060,7 @@ fn open_result(
     label: &str,
     anchor: Point,
     settings: &rustytext_core::model::Settings,
+    rerun: Option<crate::result_popup::RerunHook>,
 ) -> Result<(), String> {
     let engine = state
         .ai
@@ -2021,6 +2074,7 @@ fn open_result(
         engine,
         state.history.clone(),
         state.source_window,
+        rerun,
     )?;
     state
         .pinned_results
@@ -2068,10 +2122,19 @@ unsafe fn execute_entry(hwnd: HWND, state: &mut ToolbarWindowState, entry: Toolb
         state.ops.as_mut(),
         &services,
     );
+    let source = selection.clone();
     drop(selection);
     match result {
         Ok(report) => {
             state.stats.actions_ok.fetch_add(1, Ordering::Relaxed);
+            let rerun = build_rerun_hook(
+                entry.clone(),
+                Arc::clone(&config),
+                state.ai.clone(),
+                state.scripts.clone(),
+                state.history.clone(),
+                Arc::clone(&state.stats),
+            );
             use crate::result_popup::ResultRequest;
             let ActionReport {
                 pending_prompt,
@@ -2089,11 +2152,21 @@ unsafe fn execute_entry(hwnd: HWND, state: &mut ToolbarWindowState, entry: Toolb
             }
             let request = pending_prompt
                 .map(|draft| ResultRequest::PendingPrompt(Arc::from(draft)))
-                .or_else(|| ai_session_id.map(ResultRequest::Session))
-                .or_else(|| popup_text.map(ResultRequest::Text));
+                .or_else(|| ai_session_id.map(|id| ResultRequest::Session {
+                    id,
+                    source: source.clone(),
+                }))
+                .or_else(|| popup_text.map(|text| ResultRequest::Text { text, source }));
             if let Some(request) = request {
                 if let Err(err) =
-                    open_result(state, request, &entry.label, anchor, &config.settings)
+                    open_result(
+                        state,
+                        request,
+                        &entry.label,
+                        anchor,
+                        &config.settings,
+                        Some(rerun),
+                    )
                 {
                     crate::log_event(&err);
                     show_error_for_state(hwnd, state, "无法打开结果弹窗");
@@ -2106,6 +2179,40 @@ unsafe fn execute_entry(hwnd: HWND, state: &mut ToolbarWindowState, entry: Toolb
             show_error_for_state(hwnd, state, &message);
         }
     }
+}
+
+/// Builds the callback used by the result popup's "重新运行" action. It
+/// re-executes the same rule with the source text the user edited in the
+/// popup, using the configuration snapshot captured at the original click.
+/// Platform side effects are deliberately limited to `PlatformOps`: the
+/// callback never pastes back into the source window (that remains an
+/// explicit user action via "插入结果").
+fn build_rerun_hook(
+    entry: ToolbarEntry,
+    config: Arc<rustytext_core::model::ConfigFile>,
+    ai: Option<Arc<AiEngine>>,
+    scripts: Option<Arc<ScriptRunner>>,
+    history: Option<Arc<HistoryHandle>>,
+    stats: Arc<ActionStats>,
+) -> crate::result_popup::RerunHook {
+    Arc::new(move |selection: &str| {
+        let services = ActionServices {
+            ai: ai.as_ref(),
+            scripts: scripts.as_ref(),
+            history: history.as_ref(),
+        };
+        let mut ops = PlatformOps;
+        match execute_rule_action_with(&entry.rule, selection, &config, &mut ops, &services) {
+            Ok(report) => {
+                stats.actions_ok.fetch_add(1, Ordering::Relaxed);
+                Ok(report)
+            }
+            Err(err) => {
+                stats.actions_failed.fetch_add(1, Ordering::Relaxed);
+                Err(format_action_error(&err))
+            }
+        }
+    })
 }
 
 unsafe fn show_error_for_state(hwnd: HWND, state: &mut ToolbarWindowState, message: &str) {
@@ -3105,5 +3212,61 @@ mod tests {
                 from_overflow: true
             }
         );
+    }
+
+    #[test]
+    fn right_click_action_group_resolves_to_first_runnable_action() {
+        use rustytext_core::model::{ActionGroup, ConfigFile, GroupAction};
+
+        let mut config = ConfigFile::default();
+        config.action_groups.push(ActionGroup {
+            id: "code".into(),
+            name: "代码".into(),
+            actions: vec![
+                GroupAction {
+                    action: "cut".into(),
+                    ..Default::default()
+                },
+                GroupAction {
+                    action: "copy".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        config.action_groups.push(ActionGroup {
+            id: "nested".into(),
+            name: "嵌套".into(),
+            actions: vec![GroupAction {
+                action: "group-code".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        config.action_groups.push(ActionGroup {
+            id: "empty".into(),
+            ..Default::default()
+        });
+
+        let mut group_entry = entry("代码");
+        group_entry.rule.action = "group-code".into();
+        assert_eq!(
+            first_runnable_group_entry(&config, &group_entry)
+                .unwrap()
+                .rule
+                .action,
+            "cut"
+        );
+        assert!(first_runnable_group_entry(&config, &entry("复制")).is_none());
+        group_entry.rule.action = "group-nested".into();
+        assert_eq!(
+            first_runnable_group_entry(&config, &group_entry)
+                .unwrap()
+                .rule
+                .action,
+            "cut"
+        );
+        group_entry.rule.action = "group-empty".into();
+        assert!(first_runnable_group_entry(&config, &group_entry).is_none());
     }
 }

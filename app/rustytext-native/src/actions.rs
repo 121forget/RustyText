@@ -309,8 +309,25 @@ impl PendingPrompt {
         &self.entry.selection
     }
 
+    /// Returns a copy whose selection is replaced, so a popup can render a
+    /// prompt from source text the user edited before sending.
+    pub fn with_selection(&self, selection: &str) -> Self {
+        let mut entry = self.entry.clone();
+        entry.selection = selection.to_owned();
+        Self {
+            prompt: self.prompt.clone(),
+            entry,
+            wants_history: self.wants_history,
+        }
+    }
+
     pub fn is_question(&self) -> bool {
         self.prompt.question_mode
+    }
+
+    /// Whether this draft expects the user to pick a target language before sending.
+    pub fn chooses_translation_target(&self) -> bool {
+        self.prompt.choose_translation_target && self.prompt.translation_pair.is_none()
     }
 
     pub fn send_question(

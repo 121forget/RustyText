@@ -927,7 +927,18 @@ fn request_exit() {
 }
 
 fn set_tray_appearance(mode: AppearanceMode) {
-    let result = with_state(|state| {
+    if let Err(err) = apply_tray_appearance(mode) {
+        let text = wide(&format!("保存主题失败：{err}"));
+        let title = wide(APP_NAME);
+        let hwnd = with_state(|state| state.tray_hwnd) as HWND;
+        unsafe { MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+    }
+}
+
+/// Persist and apply an explicit appearance mode; shared by the tray menu and
+/// the settings title-bar toggle. Errors are surfaced by the caller.
+pub(crate) fn apply_tray_appearance(mode: AppearanceMode) -> Result<(), String> {
+    with_state(|state| {
         if state.exiting || state.config.settings.appearance_mode == mode {
             return Ok(());
         }
@@ -943,13 +954,7 @@ fn set_tray_appearance(mode: AppearanceMode) {
             theme.send_replace(mode);
         }
         Ok::<_, String>(())
-    });
-    if let Err(err) = result {
-        let text = wide(&format!("保存主题失败：{err}"));
-        let title = wide(APP_NAME);
-        let hwnd = with_state(|state| state.tray_hwnd) as HWND;
-        unsafe { MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
-    }
+    })
 }
 
 fn handle_command(command: u32) {

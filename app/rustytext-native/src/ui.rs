@@ -198,6 +198,8 @@ struct SettingsView {
     expanded_service_options: HashSet<String>,
     catalog_request_id: u64,
     custom_editor: Option<(Tab, usize)>,
+    /// Selected row indices per custom definition list, used by export-selected.
+    custom_selected: HashMap<Tab, HashSet<usize>>,
     custom_list_scroll: ScrollHandle,
     /// Open browser dropdown for one web search item (`searcher` tab index).
     searcher_browser_picker: Option<usize>,
@@ -305,9 +307,161 @@ fn custom_editor_after_swap(
     }
 }
 
+fn custom_editor_after_remove(
+    editor: Option<(Tab, usize)>,
+    tab: Tab,
+    index: usize,
+) -> Option<(Tab, usize)> {
+    match editor {
+        Some((page, current)) if page == tab && current == index => None,
+        Some((page, current)) if page == tab && current > index => Some((page, current - 1)),
+        other => other,
+    }
+}
+
+fn custom_selection_after_remove(selected: &HashSet<usize>, index: usize) -> HashSet<usize> {
+    selected
+        .iter()
+        .filter(|&&i| i != index)
+        .map(|&i| if i > index { i - 1 } else { i })
+        .collect()
+}
+
+fn custom_selection_after_swap(
+    selected: &HashSet<usize>,
+    from: usize,
+    to: usize,
+) -> HashSet<usize> {
+    selected
+        .iter()
+        .map(|&i| {
+            if i == from {
+                to
+            } else if i == to {
+                from
+            } else {
+                i
+            }
+        })
+        .collect()
+}
+
+/// Append only the section belonging to `tab` from an imported configuration.
+fn append_custom_items(target: &mut ConfigFile, tab: Tab, source: ConfigFile) -> usize {
+    match tab {
+        Tab::Models => {
+            let count = source.models.len();
+            target.models.extend(source.models);
+            count
+        }
+        Tab::Regexps => {
+            let count = source.regexps.len();
+            target.regexps.extend(source.regexps);
+            count
+        }
+        Tab::Predicates => {
+            let count = source.predicates.len();
+            target.predicates.extend(source.predicates);
+            count
+        }
+        Tab::Prompts => {
+            let count = source.prompts.len();
+            target.prompts.extend(source.prompts);
+            count
+        }
+        Tab::Scripts => {
+            let count = source.scripts.len();
+            target.scripts.extend(source.scripts);
+            count
+        }
+        Tab::Searchers => {
+            let count = source.searchers.len();
+            target.searchers.extend(source.searchers);
+            count
+        }
+        _ => 0,
+    }
+}
+
+/// Build a native configuration document containing only the selected rows of
+/// one custom list, preserving their original order for round-trip import.
+fn selected_custom_config(
+    source: &ConfigFile,
+    tab: Tab,
+    selected: &HashSet<usize>,
+) -> ConfigFile {
+    let mut out = ConfigFile {
+        schema_version: 1,
+        ..Default::default()
+    };
+    let keep = |index: usize| selected.contains(&index);
+    match tab {
+        Tab::Models => {
+            out.models = source
+                .models
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| keep(*i))
+                .map(|(_, item)| item.clone())
+                .collect();
+        }
+        Tab::Regexps => {
+            out.regexps = source
+                .regexps
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| keep(*i))
+                .map(|(_, item)| item.clone())
+                .collect();
+        }
+        Tab::Predicates => {
+            out.predicates = source
+                .predicates
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| keep(*i))
+                .map(|(_, item)| item.clone())
+                .collect();
+        }
+        Tab::Prompts => {
+            out.prompts = source
+                .prompts
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| keep(*i))
+                .map(|(_, item)| item.clone())
+                .collect();
+        }
+        Tab::Scripts => {
+            out.scripts = source
+                .scripts
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| keep(*i))
+                .map(|(_, item)| item.clone())
+                .collect();
+        }
+        Tab::Searchers => {
+            out.searchers = source
+                .searchers
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| keep(*i))
+                .map(|(_, item)| item.clone())
+                .collect();
+        }
+        _ => {}
+    }
+    out
+}
+
 #[cfg(test)]
 mod custom_list_tests {
-    use super::{custom_editor_after_swap, Tab};
+    use super::{
+        custom_editor_after_remove, custom_editor_after_swap, custom_selection_after_remove,
+        custom_selection_after_swap, Tab,
+    };
+    use std::collections::HashSet;
 
     #[test]
     fn sorting_custom_rows_keeps_the_same_editor_open() {
@@ -329,6 +483,38 @@ mod custom_list_tests {
         assert_eq!(
             custom_editor_after_swap(other_editor, tab, 1, 2),
             other_editor
+        );
+    }
+
+    #[test]
+    fn deleting_custom_row_keeps_editor_and_selection_aligned() {
+        let tab = Tab::Prompts;
+        assert_eq!(custom_editor_after_remove(None, tab, 2), None);
+        assert_eq!(
+            custom_editor_after_remove(Some((tab, 2)), tab, 2),
+            None
+        );
+        assert_eq!(
+            custom_editor_after_remove(Some((tab, 3)), tab, 2),
+            Some((tab, 2))
+        );
+        assert_eq!(
+            custom_editor_after_remove(Some((tab, 1)), tab, 2),
+            Some((tab, 1))
+        );
+        assert_eq!(
+            custom_editor_after_remove(Some((Tab::Scripts, 2)), tab, 2),
+            Some((Tab::Scripts, 2))
+        );
+
+        let selected: HashSet<usize> = [0, 2, 3, 5].into_iter().collect();
+        assert_eq!(
+            custom_selection_after_remove(&selected, 2),
+            [0, 2, 4].into_iter().collect()
+        );
+        assert_eq!(
+            custom_selection_after_swap(&selected, 2, 4),
+            [0, 3, 4, 5].into_iter().collect()
         );
     }
 }
@@ -425,6 +611,7 @@ impl SettingsView {
             expanded_service_options: HashSet::new(),
             catalog_request_id: 0,
             custom_editor: None,
+            custom_selected: HashMap::new(),
             custom_list_scroll: ScrollHandle::new(),
             searcher_browser_picker: None,
             prompt_picker: None,
@@ -521,6 +708,64 @@ impl SettingsView {
             self.draft.settings.appearance_mode = mode;
             self.apply_appearance(window, cx);
         }
+    }
+
+    /// Quick dark/light switch in the custom title bar. Applies immediately,
+    /// persists through the process-owned config (like the tray menu), and
+    /// keeps the unsaved indicator accurate for the rest of the draft.
+    fn toggle_titlebar_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = toggled_appearance(Theme::global(cx).is_dark());
+        self.preview_appearance(next, window, cx);
+        match crate::apply_tray_appearance(next) {
+            Ok(()) => {
+                self.saved.settings.appearance_mode = next;
+                self.draft.settings.appearance_mode = next;
+                cx.notify();
+            }
+            Err(err) => {
+                self.banner = Some(Banner::err(format!("保存主题失败：{err}")));
+                cx.notify();
+            }
+        }
+    }
+
+    /// 34px square button matching the native caption controls, placed at the
+    /// right edge of the title bar's drag region (immediately left of minimize).
+    fn titlebar_theme_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = self.palette;
+        let dark = Theme::global(cx).is_dark();
+        // Icon reflects the current appearance: sun in light mode, moon in
+        // dark mode. The label still describes the action on click.
+        let (icon, label) = if dark {
+            (AppIcon::Moon, "切换到浅色模式")
+        } else {
+            (AppIcon::Sun, "切换到深色模式")
+        };
+        div()
+            .id("titlebar-theme-toggle")
+            .role(Role::Button)
+            .aria_label(label)
+            // Stop the hit test here so Windows returns HTCLIENT instead of
+            // HTCAPTION and the click is not swallowed by the drag region.
+            .occlude()
+            .flex()
+            .w(px(34.0))
+            .h_full()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(palette.accent_soft)))
+            .active(|style| style.bg(rgb(palette.border)))
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_titlebar_appearance(window, cx)
+            }))
+            .child(icon.svg(16.0, rgb(palette.text_soft)))
+            .into_any_element()
     }
 
     /// (Re)create all field input states from the current draft. Called on
@@ -974,6 +1219,7 @@ impl SettingsView {
         self.apply_appearance(window, cx);
         self.service_catalogs.clear();
         self.custom_editor = None;
+        self.custom_selected.clear();
         self.banner = Some(Banner::ok("已还原为上次保存的配置"));
         self.rebuild_inputs(window, cx);
     }
@@ -1503,6 +1749,110 @@ impl SettingsView {
         .detach();
     }
 
+    /// Append definition rows of `tab` from a JSON file, reusing the full
+    /// config importer so native and legacy documents are both accepted.
+    fn import_custom_items(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(format!("选择要导入的{}条目 JSON", tab.label()).into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let Some(path) = receiver
+                .await
+                .ok()
+                .and_then(|result| result.ok().flatten())
+                .and_then(|mut paths| paths.drain(..).next())
+            else {
+                return;
+            };
+            let outcome: Result<ConfigFile, Banner> =
+                match crate::credential_store::read_text_file(&path) {
+                    Ok(text) => match import_detailed(&text) {
+                        Ok(report) if report.applicable => Ok(report.config),
+                        Ok(report) => Err(Banner::err(format!(
+                            "导入文件存在阻塞问题：{}",
+                            format_issues(&report.issues)
+                        ))),
+                        Err(err) => Err(Banner::err(format!("无法导入：{err}"))),
+                    },
+                    Err(err) => Err(Banner::err(format!("读取导入文件失败：{err}"))),
+                };
+            let _ = view.update_in(cx, |this, window, cx| {
+                match outcome {
+                    Ok(config) => {
+                        let added = append_custom_items(&mut this.draft, tab, config);
+                        this.banner = Some(if added == 0 {
+                            Banner::ok(format!("文件中没有可导入的「{}」条目", tab.label()))
+                        } else {
+                            Banner::ok(format!(
+                                "已导入 {added} 条「{}」条目；保存后生效",
+                                tab.label()
+                            ))
+                        });
+                        if added > 0 {
+                            this.rebuild_inputs(window, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                    Err(banner) => {
+                        this.banner = Some(banner);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Export rows selected with the row-leading ○ as a native config JSON
+    /// that can be imported back into the same list.
+    fn export_selected_custom_items(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        let selected = self
+            .custom_selected
+            .get(&tab)
+            .cloned()
+            .unwrap_or_default();
+        if selected.is_empty() {
+            self.banner = Some(Banner::err("请先点击行首 ○ 选中要导出的条目"));
+            cx.notify();
+            return;
+        }
+        let partial = selected_custom_config(&self.draft, tab, &selected);
+        let json = match export_config_json(&partial, false) {
+            Ok(json) => json,
+            Err(err) => {
+                self.banner = Some(Banner::err(format!("导出序列化失败：{err}")));
+                cx.notify();
+                return;
+            }
+        };
+        let dir = std::env::temp_dir();
+        let file_name = format!("rustytext-{}-selected.json", tab.code());
+        let receiver = cx.prompt_for_new_path(&dir, Some(&file_name));
+        let count = selected.len();
+        cx.spawn(async move |view, cx| {
+            let Some(path) = receiver.await.ok().and_then(|result| result.ok().flatten()) else {
+                return;
+            };
+            let outcome = match crate::credential_store::write_text_file(&path, &json) {
+                Ok(()) => Banner::ok(format!(
+                    "已导出 {count} 条「{}」条目到 {}",
+                    tab.label(),
+                    path.display()
+                )),
+                Err(err) => Banner::err(format!("导出失败：{err}")),
+            };
+            let _ = view.update(cx, |this, cx| {
+                this.banner = Some(outcome);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     // -- application icon / installed applications --------------------------
 
     fn pick_app_icon(&mut self, cx: &mut Context<Self>) {
@@ -1772,6 +2122,7 @@ impl SettingsView {
                 self.apply_appearance(window, cx);
                 self.service_catalogs.clear();
                 self.custom_editor = None;
+                self.custom_selected.clear();
                 self.saved = candidate;
                 self.import_preview = None;
                 self.banner = Some(Banner::ok(format!(
@@ -4015,7 +4366,7 @@ impl SettingsView {
                         div()
                             .text_xs()
                             .text_color(rgb(palette.muted))
-                            .child("动作组：组内每项输出默认跟随动作，可在每项右侧切换"),
+                            .child("动作组：组内每项输出默认跟随动作，可在每项右侧切换；工具栏左键展开、右键直接执行组内第 1 项"),
                     )
                 })
                 .child(self.hint(CASE_HINTS))
@@ -4514,13 +4865,14 @@ impl SettingsView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.text))
                     .child("动作组"),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(palette.muted))
-                    .child("开启后可在下方多选动作，组内每项默认跟随动作输出"),
             );
+        // Keep the hint on its own full-width line so it wraps instead of
+        // being clipped when the header row runs out of horizontal space.
+        let toggle_hint = div()
+            .w_full()
+            .text_xs()
+            .text_color(rgb(palette.muted))
+            .child("开启后可在下方多选动作，组内每项默认跟随动作输出；工具栏左键展开、右键直接执行第 1 项");
 
         let name_key = self.group_name_key(name, index);
         let mut card = div()
@@ -4534,7 +4886,8 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap_2()
-            .child(toggle);
+            .child(toggle)
+            .child(toggle_hint);
 
         if let (Some(group_id), Some(group)) = (group_id.as_deref(), group) {
             let name_row = div()
@@ -4600,7 +4953,7 @@ impl SettingsView {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.muted))
-                    .child("已选动作（顺序即二级页顺序）"),
+                    .child("已选动作（第 1 项为工具栏右键默认动作；顺序即二级页顺序）"),
             );
             for (ai, item) in group.actions.iter().enumerate() {
                 let item_label = action_choices(&self.draft)
@@ -4919,6 +5272,20 @@ impl SettingsView {
             Tab::Searchers => move_searcher,
             _ => unreachable!(),
         };
+        let remove_item: RemoveCustomItem = match tab {
+            Tab::Models => remove_model,
+            Tab::Regexps => remove_regexp,
+            Tab::Predicates => remove_predicate,
+            Tab::Prompts => remove_prompt,
+            Tab::Scripts => remove_script,
+            Tab::Searchers => remove_searcher,
+            _ => unreachable!(),
+        };
+        let selected_rows: HashSet<usize> = self
+            .custom_selected
+            .get(&tab)
+            .map(|rows| rows.iter().copied().filter(|&i| i < count).collect())
+            .unwrap_or_default();
         let toolbar = div()
             .flex()
             .items_center()
@@ -4934,26 +5301,59 @@ impl SettingsView {
                         div()
                             .text_xs()
                             .text_color(rgb(palette.muted))
-                            .child(format!("{count} 项")),
+                            .child(if selected_rows.is_empty() {
+                                format!("{count} 项")
+                            } else {
+                                format!("{count} 项 · 已选 {}", selected_rows.len())
+                            }),
                     ),
             )
             .child(
-                button_with_icon(palette, "custom-add", AppIcon::Plus, add_label, true)
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .flex_shrink_0()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        match tab {
-                            Tab::Models => add_model(&mut this.draft),
-                            Tab::Regexps => add_regexp(&mut this.draft),
-                            Tab::Predicates => add_predicate(&mut this.draft),
-                            Tab::Prompts => add_prompt(&mut this.draft),
-                            Tab::Scripts => add_script(&mut this.draft),
-                            Tab::Searchers => add_searcher(&mut this.draft),
-                            _ => unreachable!(),
-                        }
-                        this.custom_editor = Some((tab, count));
-                        this.custom_list_scroll.scroll_to_bottom();
-                        this.rebuild_inputs(window, cx);
-                    })),
+                    .child(
+                        icon_button_labeled(
+                            palette,
+                            format!("custom-import-{}", tab.code()),
+                            AppIcon::Import,
+                            "导入条目",
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.import_custom_items(tab, cx)
+                        })),
+                    )
+                    .child(
+                        icon_button_labeled(
+                            palette,
+                            format!("custom-export-selected-{}", tab.code()),
+                            AppIcon::Export,
+                            "导出选中条目",
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.export_selected_custom_items(tab, cx)
+                        })),
+                    )
+                    .child(
+                        button_with_icon(palette, "custom-add", AppIcon::Plus, add_label, true)
+                            .flex_shrink_0()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                match tab {
+                                    Tab::Models => add_model(&mut this.draft),
+                                    Tab::Regexps => add_regexp(&mut this.draft),
+                                    Tab::Predicates => add_predicate(&mut this.draft),
+                                    Tab::Prompts => add_prompt(&mut this.draft),
+                                    Tab::Scripts => add_script(&mut this.draft),
+                                    Tab::Searchers => add_searcher(&mut this.draft),
+                                    _ => unreachable!(),
+                                }
+                                this.custom_editor = Some((tab, count));
+                                this.custom_list_scroll.scroll_to_bottom();
+                                this.rebuild_inputs(window, cx);
+                            })),
+                    ),
             );
         let mut list = div()
             .id(format!("custom-list-{}", tab.code()))
@@ -4974,6 +5374,7 @@ impl SettingsView {
         }
         for (index, id) in ids.into_iter().enumerate() {
             let active = selected == Some(index);
+            let checked = selected_rows.contains(&index);
             let title = if id.is_empty() { "未命名" } else { id };
             let mut order = div().flex().items_center().flex_shrink_0().gap_1();
             for (delta, icon, label) in [
@@ -4981,7 +5382,7 @@ impl SettingsView {
                 (1, AppIcon::ArrowDown, "下移"),
             ] {
                 let target = index.checked_add_signed(delta).filter(|next| *next < count);
-                let control = Button::new(format!("custom-move-{index}-{delta}"))
+                let control = Button::new(format!("custom-move-{}-{index}-{delta}", tab.code()))
                     .ghost()
                     .size(px(28.0))
                     .px_0()
@@ -4994,6 +5395,9 @@ impl SettingsView {
                         move_item(&mut this.draft, index, delta);
                         this.custom_editor =
                             custom_editor_after_swap(this.custom_editor, tab, index, next);
+                        if let Some(rows) = this.custom_selected.get_mut(&tab) {
+                            *rows = custom_selection_after_swap(rows, index, next);
+                        }
                         this.custom_list_scroll.scroll_to_item(next);
                         this.rebuild_inputs(window, cx);
                     }))
@@ -5062,13 +5466,60 @@ impl SettingsView {
                     .svg(14.0, rgb(palette.muted))
                     .flex_shrink_0(),
                 );
+            let select = Button::new(format!("custom-select-{}-{index}", tab.code()))
+                .ghost()
+                .size(px(24.0))
+                .px_0()
+                .flex_shrink_0()
+                .tooltip(if checked { "取消选中" } else { "选中" })
+                .accessibility_label(format!(
+                    "{}：{title}",
+                    if checked { "取消选中" } else { "选中" }
+                ))
+                .child(
+                    (if checked {
+                        AppIcon::RadioChecked
+                    } else {
+                        AppIcon::Circle
+                    })
+                    .svg(14.0, rgb(if checked {
+                        palette.accent
+                    } else {
+                        palette.muted
+                    })),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let rows = this.custom_selected.entry(tab).or_default();
+                    if !rows.remove(&index) {
+                        rows.insert(index);
+                    }
+                    cx.notify();
+                }));
+            let remove = Button::new(format!("custom-remove-{}-{index}", tab.code()))
+                .ghost()
+                .size(px(28.0))
+                .px_0()
+                .flex_shrink_0()
+                .tooltip("删除")
+                .accessibility_label(format!("删除：{title}"))
+                .child(AppIcon::Trash.svg(14.0, rgb(palette.muted)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    remove_item(&mut this.draft, index);
+                    this.custom_editor =
+                        custom_editor_after_remove(this.custom_editor, tab, index);
+                    if let Some(rows) = this.custom_selected.get_mut(&tab) {
+                        *rows = custom_selection_after_remove(rows, index);
+                    }
+                    this.rebuild_inputs(window, cx);
+                }));
             let row = div()
-                .id(format!("custom-item-{index}"))
+                .id(format!("custom-item-{}-{index}", tab.code()))
                 .w_full()
                 .flex()
                 .items_center()
                 .flex_shrink_0()
                 .pl_2()
+                .pr_1()
                 .py_1()
                 .rounded_md()
                 .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
@@ -5077,7 +5528,7 @@ impl SettingsView {
                     row.bg(rgb(palette.accent_soft))
                         .font_weight(FontWeight::SEMIBOLD)
                 })
-                .child(order)
+                .child(select)
                 .child(toggle.on_click(cx.listener(move |this, _, _, cx| {
                     this.custom_editor = (!active).then_some((tab, index));
                     this.prompt_picker = None;
@@ -5086,7 +5537,9 @@ impl SettingsView {
                         this.prompt_advanced = false;
                     }
                     cx.notify();
-                })));
+                })))
+                .child(order)
+                .child(remove);
             list = list.child(row);
         }
         let mut root = div().flex().flex_col().gap_3().child(
@@ -5114,25 +5567,16 @@ impl SettingsView {
 
     fn custom_editor_panel(&self, tab: Tab, index: usize, cx: &mut Context<Self>) -> Div {
         let palette = self.palette;
-        let (prefix, remove_item): (&str, RemoveCustomItem) = match tab {
-            Tab::Models => ("model", remove_model),
-            Tab::Regexps => ("regexp", remove_regexp),
-            Tab::Predicates => ("predicate", remove_predicate),
-            Tab::Prompts => ("prompt", remove_prompt),
-            Tab::Scripts => ("script", remove_script),
-            Tab::Searchers => ("searcher", remove_searcher),
+        let prefix = match tab {
+            Tab::Models => "model",
+            Tab::Regexps => "regexp",
+            Tab::Predicates => "predicate",
+            Tab::Prompts => "prompt",
+            Tab::Scripts => "script",
+            Tab::Searchers => "searcher",
             _ => unreachable!(),
         };
-        let mut actions = div().flex().items_center().gap_2().child(
-            button_with_icon(palette, "custom-delete", AppIcon::Trash, "删除", false).on_click(
-                cx.listener(move |this, _, window, cx| {
-                    remove_item(&mut this.draft, index);
-                    this.custom_editor = None;
-                    this.searcher_browser_picker = None;
-                    this.rebuild_inputs(window, cx);
-                }),
-            ),
-        );
+        let mut actions = div().flex().items_center().gap_2();
         if tab == Tab::Prompts {
             actions = actions.child(
                 button_with_icon(
@@ -7751,7 +8195,15 @@ impl Render for SettingsView {
                     gpui_kit::component::TitleBar::new()
                         .border_b_0()
                         .bg(rgb(palette.surface))
-                        .text_color(rgb(palette.text)),
+                        .text_color(rgb(palette.text))
+                        .child(
+                            div()
+                                .ml_auto()
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .child(self.titlebar_theme_toggle(cx)),
+                        ),
                 )
                 .child(div().w_full().flex_1().min_h(px(0.0)).child(body))
         }
@@ -7776,6 +8228,15 @@ fn open_uninstaller() -> Result<(), String> {
 // Diagnostic switch for comparing the native caption against the default, title-free UI.
 fn show_native_settings_title() -> bool {
     std::env::var_os("RUSTYTEXT_NATIVE_SETTINGS_TITLE").is_some_and(|value| value == "1")
+}
+
+/// Title-bar toggle alternates between the two explicit appearances.
+fn toggled_appearance(dark: bool) -> AppearanceMode {
+    if dark {
+        AppearanceMode::Light
+    } else {
+        AppearanceMode::Dark
+    }
 }
 
 fn window_options(cx: &App) -> WindowOptions {
@@ -8296,6 +8757,15 @@ mod appearance_tests {
     }
 
     #[test]
+    fn titlebar_toggle_alternates_explicit_appearances() {
+        use super::toggled_appearance;
+        use rustytext_core::model::AppearanceMode;
+
+        assert_eq!(toggled_appearance(false), AppearanceMode::Dark);
+        assert_eq!(toggled_appearance(true), AppearanceMode::Light);
+    }
+
+    #[test]
     fn appearance_choices_parse_reference_values() {
         let mut settings = Settings::default();
         apply_appearance_choice(&mut settings, AppearancePicker::ActionCount, "4");
@@ -8313,4 +8783,5 @@ mod appearance_tests {
         apply_appearance_choice(&mut settings, AppearancePicker::Animation, "none");
         assert_eq!(settings.toolbar_animation, ToolbarAnimation::None);
     }
+
 }
