@@ -25,7 +25,8 @@ use rustytext_core::selection::{
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{HWND, MAX_PATH};
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorInfo, GetForegroundWindow, GetWindowThreadProcessId, LoadCursorW, CURSORINFO,
@@ -292,6 +293,21 @@ pub fn foreground_window() -> Option<isize> {
     } else {
         Some(hwnd.0 as isize)
     }
+}
+
+/// True when `window` belongs to this process (settings window, toolbar or
+/// result popup). Selection gestures starting inside our own windows must not
+/// trigger capture, while gestures in other apps keep working even when the
+/// settings window is open in the background.
+pub fn window_belongs_to_current_process(window: isize) -> bool {
+    if window == 0 {
+        return false;
+    }
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(HWND(window as *mut _), Some(&mut pid));
+    }
+    pid != 0 && pid == unsafe { GetCurrentProcessId() }
 }
 
 /// Activates `hwnd` and waits until Windows confirms it owns the foreground.

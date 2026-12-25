@@ -446,15 +446,14 @@ impl Runtime {
         // cancel/retry/new prompt/process shutdown does.
     }
 
-    fn set_ui_paused(&self, paused: bool) {
-        self.flags.set_ui_paused(paused);
-        if paused {
-            self.shared.cancel();
-            self.toolbar_shared
-                .request_hide(toolbar::HideReason::OpenSettings);
-        }
-        // Policy (T12): opening or closing the settings window never cancels a
-        // background AI session; task state is owned here, not by any window.
+    /// Drops queued/in-flight selections and hides the toolbar when moving
+    /// into a state that must not surface stale results (e.g. opening the
+    /// settings window). Gesture handling itself stays enabled so selections
+    /// in other apps keep working while the settings window is open.
+    fn cancel_and_hide_toolbar(&self) {
+        self.shared.cancel();
+        self.toolbar_shared
+            .request_hide(toolbar::HideReason::OpenSettings);
     }
 
     /// Applies the complete system scene bitmask. Transitions invalidate
@@ -1073,7 +1072,10 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_TOOLBAR_EVENT => {
-            // Wake-up only: run_message_loop drains the request mailbox.
+            // Wake-up for both loops: the tray loop calls this on its next
+            // iteration, while the GPUI settings loop only dispatches window
+            // messages, so present the request here as well.
+            service_pending_toolbar();
             0
         }
         WM_AI_EVENT => {
@@ -1240,6 +1242,136 @@ fn notify_running_instance() -> bool {
     }
 }
 
+/// Presents the newest captured selection in the native toolbar. The request
+/// is only drained on the UI thread, never in a hook. Called from the tray
+/// loop and from `WM_TOOLBAR_EVENT` so toolbars keep working while the GPUI
+/// settings window owns the message loop.
+fn service_pending_toolbar() {
+    let pending_toolbar = with_state(|state| {
+        if state.exiting
+            || state
+                .runtime
+                .as_ref()
+                .is_some_and(|runtime| !runtime.flags.system_reasons().is_empty())
+        {
+            // Scene pause invalidated these requests; they must not be
+            // presented after recovery (historical stale-result bug).
+            return None;
+        }
+        state.toolbar_requests.take()
+    });
+    let Some(request) = pending_toolbar else {
+        return;
+    };
+    let outcome = with_state(|state| -> Result<(), String> {
+        if state.toolbar.is_none() {
+            let shared = state
+                .toolbar_shared
+                .clone()
+                .ok_or_else(|| "toolbar shared state missing".to_string())?;
+            let config = state
+                .config_cell
+                .clone()
+                .ok_or_else(|| "config cell missing".to_string())?;
+            let mut controller = toolbar::ToolbarController::with_config_cell(
+                shared,
+                config,
+                Arc::clone(&state.action_stats),
+            );
+            if let Some(ai) = state.ai_engine.as_ref() {
+                controller = controller.with_ai(Arc::clone(ai));
+            }
+            if let Some(scripts) = state.scripts.as_ref() {
+                controller = controller.with_scripts(Arc::clone(scripts));
+            }
+            if let Some(history) = state.history.as_ref() {
+                controller = controller.with_history(Arc::clone(history));
+            }
+            state.toolbar = Some(controller);
+        }
+        if let Some((title, draft)) = request.pending_prompt {
+            return state
+                .toolbar
+                .as_mut()
+                .expect("toolbar controller")
+                .show_pending_prompt(&title, draft, request.trigger_pos, request.source_window);
+        }
+        let item_count = request.entries.len();
+        let generation = request.generation;
+        let rect = state
+            .toolbar
+            .as_mut()
+            .expect("toolbar controller")
+            .show(request)?;
+        let log_path = state.log_path.clone();
+        append_log(
+            &log_path,
+            &format!(
+                "toolbar shown generation={} items={} at={},{} size={}x{}",
+                generation,
+                item_count,
+                rect.left,
+                rect.top,
+                rect.width(),
+                rect.height()
+            ),
+        );
+        Ok(())
+    });
+    let smoke = with_state(|state| state.toolbar_smoke);
+    match outcome {
+        Ok(()) => {
+            if smoke {
+                println!("toolbar_shown=ok");
+                let info = with_state(|state| {
+                    let diag = state
+                        .toolbar
+                        .as_ref()
+                        .and_then(|toolbar| toolbar.window_diag());
+                    let before = state.smoke_foreground;
+                    let after = platform::foreground_window();
+                    (diag, before, after)
+                });
+                if let Some(diag) = info.0 {
+                    println!(
+                        "toolbar_rect={},{},{},{}",
+                        diag.rect.left, diag.rect.top, diag.rect.right, diag.rect.bottom
+                    );
+                    println!("toolbar_visible={}", diag.visible as u8);
+                    println!("toolbar_noactivate={}", diag.noactivate() as u8);
+                    println!("toolbar_topmost={}", diag.topmost() as u8);
+                    println!("toolbar_toolwindow={}", diag.toolwindow() as u8);
+                }
+                println!(
+                    "foreground_before={}",
+                    info.1
+                        .map(|h| format!("0x{h:X}"))
+                        .unwrap_or_else(|| "none".into())
+                );
+                println!(
+                    "foreground_after={}",
+                    info.2
+                        .map(|h| format!("0x{h:X}"))
+                        .unwrap_or_else(|| "none".into())
+                );
+                println!(
+                    "foreground_preserved={}",
+                    (info.1.is_some() && info.1 == info.2) as u8
+                );
+            }
+        }
+        Err(err) => {
+            with_state(|state| {
+                let log_path = state.log_path.clone();
+                append_log(&log_path, &format!("toolbar show failed: {err}"));
+            });
+            if smoke {
+                println!("toolbar_shown=failed");
+            }
+        }
+    }
+}
+
 /// Background message loop. GPUI runs only while a settings window is open;
 /// closing it returns here, leaving tray, hooks and config state in this loop.
 fn run_message_loop() -> i32 {
@@ -1274,8 +1406,14 @@ fn run_message_loop() -> i32 {
                 if let Some(toolbar) = state.toolbar.as_mut() {
                     toolbar.hide(toolbar::HideReason::OpenSettings);
                 }
+                // Drop any selection still queued or in flight when the
+                // settings window opens. The running settings window no longer
+                // pauses gesture handling globally: gestures originating in
+                // other apps keep working and their toolbars are serviced by
+                // WM_TOOLBAR_EVENT while the GPUI loop is running.
+                let _ = state.toolbar_requests.take();
                 if let Some(runtime) = state.runtime.as_ref() {
-                    runtime.set_ui_paused(true);
+                    runtime.cancel_and_hide_toolbar();
                 }
             });
             let _ = ui::run_settings(ui::SettingsInit {
@@ -1290,9 +1428,6 @@ fn run_message_loop() -> i32 {
                 state.settings_open = false;
                 state.settings_hwnd = 0;
                 state.settings_theme = None;
-                if let Some(runtime) = state.runtime.as_ref() {
-                    runtime.set_ui_paused(false);
-                }
                 if state.exiting {
                     state.settings_cycles_remaining = 0;
                 } else if state.settings_cycles_remaining > 0 {
@@ -1313,136 +1448,7 @@ fn run_message_loop() -> i32 {
             continue;
         }
 
-        // Present the newest captured selection in the native toolbar. The
-        // request is only drained here on the UI thread, never in a hook.
-        let pending_toolbar = with_state(|state| {
-            if state.exiting
-                || state.open_settings_requested
-                || state
-                    .runtime
-                    .as_ref()
-                    .is_some_and(|runtime| !runtime.flags.system_reasons().is_empty())
-            {
-                // Scene pause invalidated these requests; they must not be
-                // presented after recovery (historical stale-result bug).
-                return None;
-            }
-            state.toolbar_requests.take()
-        });
-        if let Some(request) = pending_toolbar {
-            let outcome = with_state(|state| -> Result<(), String> {
-                if state.toolbar.is_none() {
-                    let shared = state
-                        .toolbar_shared
-                        .clone()
-                        .ok_or_else(|| "toolbar shared state missing".to_string())?;
-                    let config = state
-                        .config_cell
-                        .clone()
-                        .ok_or_else(|| "config cell missing".to_string())?;
-                    let mut controller = toolbar::ToolbarController::with_config_cell(
-                        shared,
-                        config,
-                        Arc::clone(&state.action_stats),
-                    );
-                    if let Some(ai) = state.ai_engine.as_ref() {
-                        controller = controller.with_ai(Arc::clone(ai));
-                    }
-                    if let Some(scripts) = state.scripts.as_ref() {
-                        controller = controller.with_scripts(Arc::clone(scripts));
-                    }
-                    if let Some(history) = state.history.as_ref() {
-                        controller = controller.with_history(Arc::clone(history));
-                    }
-                    state.toolbar = Some(controller);
-                }
-                if let Some((title, draft)) = request.pending_prompt {
-                    return state
-                        .toolbar
-                        .as_mut()
-                        .expect("toolbar controller")
-                        .show_pending_prompt(
-                            &title,
-                            draft,
-                            request.trigger_pos,
-                            request.source_window,
-                        );
-                }
-                let item_count = request.entries.len();
-                let generation = request.generation;
-                let rect = state
-                    .toolbar
-                    .as_mut()
-                    .expect("toolbar controller")
-                    .show(request)?;
-                let log_path = state.log_path.clone();
-                append_log(
-                    &log_path,
-                    &format!(
-                        "toolbar shown generation={} items={} at={},{} size={}x{}",
-                        generation,
-                        item_count,
-                        rect.left,
-                        rect.top,
-                        rect.width(),
-                        rect.height()
-                    ),
-                );
-                Ok(())
-            });
-            let smoke = with_state(|state| state.toolbar_smoke);
-            match outcome {
-                Ok(()) => {
-                    if smoke {
-                        println!("toolbar_shown=ok");
-                        let info = with_state(|state| {
-                            let diag = state
-                                .toolbar
-                                .as_ref()
-                                .and_then(|toolbar| toolbar.window_diag());
-                            let before = state.smoke_foreground;
-                            let after = platform::foreground_window();
-                            (diag, before, after)
-                        });
-                        if let Some(diag) = info.0 {
-                            println!(
-                                "toolbar_rect={},{},{},{}",
-                                diag.rect.left, diag.rect.top, diag.rect.right, diag.rect.bottom
-                            );
-                            println!("toolbar_visible={}", diag.visible as u8);
-                            println!("toolbar_noactivate={}", diag.noactivate() as u8);
-                            println!("toolbar_topmost={}", diag.topmost() as u8);
-                            println!("toolbar_toolwindow={}", diag.toolwindow() as u8);
-                        }
-                        println!(
-                            "foreground_before={}",
-                            info.1
-                                .map(|h| format!("0x{h:X}"))
-                                .unwrap_or_else(|| "none".into())
-                        );
-                        println!(
-                            "foreground_after={}",
-                            info.2
-                                .map(|h| format!("0x{h:X}"))
-                                .unwrap_or_else(|| "none".into())
-                        );
-                        println!(
-                            "foreground_preserved={}",
-                            (info.1.is_some() && info.1 == info.2) as u8
-                        );
-                    }
-                }
-                Err(err) => {
-                    with_state(|state| {
-                        let log_path = state.log_path.clone();
-                        append_log(&log_path, &format!("toolbar show failed: {err}"));
-                    });
-                    if smoke {
-                        println!("toolbar_shown=failed");
-                    }
-                }
-            }
-        }
+        service_pending_toolbar();
 
         let ret = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
         if ret == 0 || ret == -1 {

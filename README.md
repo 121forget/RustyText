@@ -29,6 +29,10 @@ RustyText 是在 **TextGO** 基础上重写和扩展的 Windows 原生划词工�
 
 ## 近期版本更新
 
+### v0.5.1
+
+- **设置页打开时可继续划词**：设置窗口保持打开期间，切换到浏览器、编辑器等其他应用划选文字仍可正常弹出工具栏；在设置页自身控件内拖选不会误触发。此前打开设置页会暂停全部划词监听，且工具栏请求需等到设置页关闭后才能显示。
+
 ### v0.5.0
 
 - **结果弹窗**：原文与输出均可直接编辑；原文显示在输出上方，默认单行，可点箭头或按 Ctrl+Enter 展开全部，左侧带强调色竖线；编辑原文后可点击「重新运行」按新内容重新执行当前动作，流式输出不会覆盖手动修改。翻译出结果后，底部目标语言选择器保持显示，切换语言即按当前原文重新翻译，其余结果页按钮保持不变。
@@ -88,7 +92,7 @@ RustyText 是在 **TextGO** 基础上重写和扩展的 Windows 原生划词工�
 
 ## 安装
 
-从 [Releases](https://github.com/121forget/RustyText/releases) 下载最新的 `RustyText-0.5.0-setup.exe` 运行安装。安装完成后可在最后一步直接启动 RustyText。
+从 [Releases](https://github.com/121forget/RustyText/releases) 下载最新的 `RustyText-0.5.1-setup.exe` 运行安装。安装完成后可在最后一步直接启动 RustyText。
 
 ## 与 TextGO 的关系
 

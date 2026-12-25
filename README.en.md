@@ -29,6 +29,10 @@ RustyText is a native Windows text-selection toolbar rewritten and extended from
 
 ## Recent Updates
 
+### v0.5.1
+
+- **Selection keeps working while settings is open**: with the settings window left open, selecting text in other apps such as browsers and editors still shows the toolbar as usual; dragging inside the settings page's own controls does not trigger it. Previously opening settings paused all selection monitoring, and toolbar requests could not be shown until settings was closed.
+
 ### v0.5.0
 
 - **Result popup**: both the source text and the output are directly editable. The source appears above the output as a single line by default and expands via the chevron or Ctrl+Enter, with an accent-colored bar on the left. After editing the source, click "Rerun" to execute the current action again with the new text; streaming output never overwrites manual edits. After a translation finishes, the target-language picker stays visible at the bottom and switching the language re-translates the current source, while the other result-page buttons remain unchanged.
@@ -88,7 +92,7 @@ Ask questions about selected text, paragraphs, or code. The result window stream
 
 ## Installation
 
-Download the latest `RustyText-0.5.0-setup.exe` from [Releases](https://github.com/121forget/RustyText/releases) and run the installer. You can launch RustyText directly from the final installer page.
+Download the latest `RustyText-0.5.1-setup.exe` from [Releases](https://github.com/121forget/RustyText/releases) and run the installer. You can launch RustyText directly from the final installer page.
 
 ## Relationship with TextGO
 
