@@ -72,6 +72,10 @@ impl RuntimeFlags {
         self.enabled.load(Ordering::Relaxed)
     }
 
+    /// Retained for modal UI pauses. The settings window deliberately does not
+    /// use this global flag: gestures stay active so other apps can still be
+    /// selected while the settings window remains open.
+    #[allow(dead_code)]
     pub fn set_ui_paused(&self, paused: bool) {
         self.ui_paused.store(paused, Ordering::Relaxed);
     }

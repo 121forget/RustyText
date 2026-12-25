@@ -104,6 +104,13 @@ pub fn cursor_is_valid(check_i_beam: bool) -> bool {
     }
 }
 
+/// Gestures/shortcuts whose foreground source is one of our own windows
+/// (settings window, toolbar, result popup) are ignored. Other applications
+/// remain selectable even while the settings window stays open.
+fn source_window_accepts_gestures(source_window: Option<isize>) -> bool {
+    !source_window.is_some_and(crate::platform::window_belongs_to_current_process)
+}
+
 /// Hook-thread runtime state. The Win32 hook procedures access it through the
 /// single global slot; all calls on the hook thread are short and non-blocking.
 pub struct HookRuntime {
@@ -181,6 +188,12 @@ impl HookRuntime {
         };
         let name = name.clone();
         let source_window = crate::platform::foreground_window();
+        if !source_window_accepts_gestures(source_window) {
+            crate::log_event(&format!(
+                "shortcut ignored reason=own_window shortcut={name}"
+            ));
+            return;
+        }
         let trigger_pos = crate::platform::cursor_pos().unwrap_or_else(|| Point::new(0.0, 0.0));
         self.shared
             .submit_shortcut(&name, source_window, trigger_pos, now_ms);
@@ -386,6 +399,13 @@ impl HookRuntime {
         // `GetForegroundWindow` is a lightweight user32 call and is allowed in
         // the hook callback; no UIA/disk/network work happens here.
         let source_window = crate::platform::foreground_window();
+        if !source_window_accepts_gestures(source_window) {
+            crate::log_event(&format!(
+                "gesture ignored reason=own_window kind={}",
+                signal.kind.code()
+            ));
+            return;
+        }
         crate::log_event(&format!(
             "gesture detected kind={} at={:.0},{:.0}",
             signal.kind.code(),
@@ -813,6 +833,38 @@ mod tests {
         rt.on_key_message(VK_C.0 as u32, false, 0, 4);
         rt.on_key_message(VK_LCONTROL.0 as u32, false, 0, 5);
         assert!(!crate::platform::clipboard::take_user_copy_interrupt_for_test());
+    }
+
+    #[test]
+    fn own_process_foreground_windows_are_not_gesture_sources() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow};
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let title: Vec<u16> = "rustytext-own-window-test\0".encode_utf16().collect();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null(), "CreateWindowExW failed");
+        let raw = hwnd as isize;
+        assert!(crate::platform::window_belongs_to_current_process(raw));
+        assert!(!source_window_accepts_gestures(Some(raw)));
+        assert!(source_window_accepts_gestures(None));
+        assert!(!crate::platform::window_belongs_to_current_process(0));
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
     }
 
     #[test]
