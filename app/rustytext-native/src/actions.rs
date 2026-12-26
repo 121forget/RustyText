@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustytext_core::ai as core_ai;
-use rustytext_core::constants::{PROMPT_MARK, SCRIPT_MARK, SEARCHER_MARK};
+use rustytext_core::constants::{LONG_PRESS_SHORTCUT, PROMPT_MARK, SCRIPT_MARK, SEARCHER_MARK};
 use rustytext_core::executor::{
     decide_output, plan_rule_action, ActionPlan, ActionPlanError, OutputDecision,
 };
@@ -29,7 +29,7 @@ use crate::config_cell::ConfigCell;
 use crate::history::HistoryHandle;
 use crate::platform::{self, SelectionBounds};
 use crate::script::ScriptRunner;
-use crate::worker::{CaptureFailure, DeliveredSelection, DeliverySink};
+use crate::worker::{CaptureFailure, DeliveredSelection, DeliverySink, LongPressRequest};
 
 /// Latest-only mailbox between the worker and the UI thread.
 #[derive(Default)]
@@ -74,6 +74,8 @@ pub struct ToolbarRequest {
 pub trait ActionOps: Send {
     fn set_clipboard_text(&mut self, text: &str) -> Result<(), String>;
     fn get_clipboard_text(&mut self) -> String;
+    /// Sends Ctrl+V to the foreground window (paste action).
+    fn send_paste(&mut self) -> Result<(), String>;
     fn open_target(&mut self, target: &str) -> Result<(), String>;
     /// Open a target in a chosen browser; empty `browser` means system default.
     fn open_target_in_browser(&mut self, target: &str, browser: &str) -> Result<(), String> {
@@ -92,6 +94,10 @@ impl ActionOps for PlatformOps {
 
     fn get_clipboard_text(&mut self) -> String {
         platform::clipboard::get_clipboard_text()
+    }
+
+    fn send_paste(&mut self) -> Result<(), String> {
+        platform::clipboard::send_paste_keys()
     }
 
     fn open_target(&mut self, target: &str) -> Result<(), String> {
@@ -149,6 +155,13 @@ impl ActionError {
         Self {
             code: "clipboard_failed",
             message: "无法写入系统剪贴板",
+        }
+    }
+
+    fn paste_failed() -> Self {
+        Self {
+            code: "paste_failed",
+            message: "无法发送粘贴快捷键",
         }
     }
 
@@ -675,6 +688,12 @@ fn run_rule_action_inner(
     config: &ConfigFile,
     ops: &mut dyn ActionOps,
 ) -> Result<(ActionReport, Option<String>), ActionError> {
+    // `paste` is pure keyboard simulation and needs no selection; the other
+    // built-in actions are planned by the core executor.
+    if rule.action == "paste" {
+        ops.send_paste().map_err(|_| ActionError::paste_failed())?;
+        return Ok((ActionReport::default(), None));
+    }
     let plan =
         plan_rule_action(rule, selection, clipboard, config).map_err(ActionError::from_plan)?;
     let is_searcher = rule.action.starts_with(SEARCHER_MARK);
@@ -1025,6 +1044,41 @@ impl DeliverySink for ActionSink {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(failure.code);
     }
+
+    /// Reference `handleShortcutEvent` special case: long press shows a toolbar
+    /// containing a single `paste` button at the pointer, without a captured
+    /// selection and without consulting configured shortcut groups. When silent
+    /// paste is enabled, it sends Ctrl+V directly instead of showing the toolbar.
+    fn long_press(&mut self, request: LongPressRequest) {
+        if self.config.load().settings.long_press_silent_paste {
+            crate::log_event("long press silent paste shortcut=LongPress");
+            if let Err(err) = self.ops.send_paste() {
+                crate::log_event(&format!("long press silent paste failed code={err}"));
+            }
+            return;
+        }
+        let rule = Rule {
+            shortcut: LONG_PRESS_SHORTCUT.to_string(),
+            action: "paste".into(),
+            ..Default::default()
+        };
+        let entry = ToolbarEntry::from_rule(rule);
+        crate::log_event("plan toolbar shortcut=LongPress entries=1 overflow=0");
+        self.requests.publish(ToolbarRequest {
+            generation: request.generation,
+            shortcut: LONG_PRESS_SHORTCUT.to_string(),
+            pending_prompt: None,
+            selection: String::new(),
+            bounds: None,
+            trigger_pos: request.trigger_pos,
+            source_window: request.source_window,
+            source_app: request.source_app,
+            entries: vec![entry],
+            overflow: Vec::new(),
+        });
+        self.stats.toolbar_requests.fetch_add(1, Ordering::Relaxed);
+        (self.notify)();
+    }
 }
 
 #[cfg(test)]
@@ -1047,6 +1101,7 @@ mod tests {
         fail_clipboard: bool,
         fail_open: bool,
         clipboard_reads: usize,
+        pastes: Arc<AtomicUsize>,
     }
 
     impl ActionOps for MockOps {
@@ -1062,6 +1117,11 @@ mod tests {
         fn get_clipboard_text(&mut self) -> String {
             self.clipboard_reads += 1;
             self.clipboard.clone()
+        }
+
+        fn send_paste(&mut self) -> Result<(), String> {
+            self.pastes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
         }
 
         fn open_target(&mut self, target: &str) -> Result<(), String> {
@@ -1161,6 +1221,99 @@ mod tests {
         let snap = stats.snapshot();
         assert_eq!(snap.toolbar_requests, 1);
         assert_eq!(snap.plan_skipped, 0);
+    }
+
+    #[test]
+    fn long_press_publishes_paste_only_toolbar_without_selection() {
+        let config = Arc::new(base_config(ExecutionMode::Toolbar, vec![rule("copy", "")]));
+        let requests = ToolbarRequests::new();
+        let stats = Arc::new(ActionStats::default());
+        let (tx, rx) = mpsc::channel();
+        let notify: Notifier = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let mut sink = ActionSink::new(
+            config,
+            Arc::clone(&requests),
+            notify,
+            Box::new(MockOps::default()),
+            Arc::clone(&stats),
+        );
+        sink.long_press(LongPressRequest {
+            generation: 11,
+            trigger_pos: Point::new(12.0, 34.0),
+            source_window: Some(42),
+            source_app: Some("C:\\Apps\\Note.exe".into()),
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(1))
+            .expect("toolbar notified");
+
+        let req = requests.take().expect("paste toolbar published");
+        assert_eq!(req.generation, 11);
+        assert_eq!(req.shortcut, LONG_PRESS_SHORTCUT);
+        assert_eq!(req.selection, "");
+        assert!(req.bounds.is_none());
+        assert_eq!(req.trigger_pos, Point::new(12.0, 34.0));
+        assert_eq!(req.source_window, Some(42));
+        assert_eq!(req.entries.len(), 1);
+        assert_eq!(req.entries[0].rule.action, "paste");
+        assert_eq!(req.entries[0].label, "粘贴");
+        assert!(req.overflow.is_empty());
+        assert!(req.pending_prompt.is_none());
+        assert_eq!(stats.snapshot().toolbar_requests, 1);
+    }
+
+    #[test]
+    fn long_press_silent_paste_sends_paste_without_publishing_toolbar() {
+        let mut config = base_config(ExecutionMode::Toolbar, vec![rule("copy", "")]);
+        config.settings.long_press_silent_paste = true;
+        let requests = ToolbarRequests::new();
+        let stats = Arc::new(ActionStats::default());
+        let (tx, _rx) = mpsc::channel();
+        let notify: Notifier = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let pastes = Arc::new(AtomicUsize::new(0));
+        let ops = MockOps {
+            pastes: Arc::clone(&pastes),
+            ..Default::default()
+        };
+        let mut sink = ActionSink::new(
+            Arc::new(config),
+            Arc::clone(&requests),
+            notify,
+            Box::new(ops),
+            Arc::clone(&stats),
+        );
+        sink.long_press(LongPressRequest {
+            generation: 12,
+            trigger_pos: Point::new(12.0, 34.0),
+            source_window: Some(42),
+            source_app: Some("C:\\Apps\\Note.exe".into()),
+        });
+        assert_eq!(pastes.load(Ordering::Relaxed), 1);
+        assert!(requests.take().is_none());
+        assert_eq!(stats.snapshot().toolbar_requests, 0);
+    }
+
+    #[test]
+    fn paste_action_sends_paste_without_touching_clipboard() {
+        let config = base_config(ExecutionMode::Toolbar, Vec::new());
+        let mut ops = MockOps::default();
+        let services = ActionServices::default();
+        let rule = Rule {
+            id: "paste".into(),
+            shortcut: LONG_PRESS_SHORTCUT.to_string(),
+            action: "paste".into(),
+            ..Default::default()
+        };
+        let report = execute_rule_action_with(&rule, "", &config, &mut ops, &services)
+            .expect("paste action executes");
+        assert!(!report.copied);
+        assert!(report.replace_text.is_none());
+        assert!(report.popup_text.is_none());
+        assert!(ops.written.is_empty(), "paste must not write the clipboard");
+        assert_eq!(ops.clipboard_reads, 0);
     }
 
     #[test]

@@ -264,10 +264,10 @@ pub fn validate_config(config: &ConfigFile) -> Vec<ValidationIssue> {
 
     for (index, prompt) in config.prompts.iter().enumerate() {
         let base = format!("prompts[{index}]");
-        if prompt.provider.is_empty() || prompt.model.is_empty() {
+        if !prompt.provider.is_empty() && prompt.model.is_empty() {
             issues.push(ValidationIssue::new(
                 base.clone(),
-                "prompt requires provider and model".to_string(),
+                "prompt requires model when provider is set".to_string(),
             ));
         }
         if prompt.target_language.as_deref() == Some("") {
@@ -966,10 +966,10 @@ mod tests {
     }
 
     #[test]
-    fn empty_provider_and_model_are_reported_but_custom_provider_allowed() {
+    fn empty_prompt_provider_is_allowed_but_chosen_provider_requires_model() {
         let mut config = default_config();
         config.prompts.push(Prompt {
-            id: "empty".into(),
+            id: "unconfigured".into(),
             provider: "".into(),
             model: "".into(),
             ..Default::default()
@@ -980,9 +980,17 @@ mod tests {
             model: "m".into(),
             ..Default::default()
         });
+        assert!(validate_config(&config).is_empty());
+
+        config.prompts.push(Prompt {
+            id: "missing-model".into(),
+            provider: "openai".into(),
+            model: "".into(),
+            ..Default::default()
+        });
         let issues = validate_config(&config);
         assert_eq!(issues.len(), 1);
-        assert_eq!(issues[0].path, "prompts[0]");
+        assert_eq!(issues[0].path, "prompts[2]");
     }
 
     #[test]

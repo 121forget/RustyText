@@ -431,10 +431,23 @@ pub struct CaptureFailure {
     pub source_window: Option<isize>,
 }
 
+/// Long-press trigger: the reference shows a paste-only toolbar immediately,
+/// without capturing a selection (the button is still held and nothing needs
+/// to be selected).
+#[derive(Clone, Debug)]
+pub struct LongPressRequest {
+    pub generation: u64,
+    pub trigger_pos: Point,
+    pub source_window: Option<isize>,
+    pub source_app: Option<String>,
+}
+
 /// Consumer of accepted results (shared slot now, toolbar/popup in T11).
 pub trait DeliverySink: Send {
     fn deliver(&mut self, result: DeliveredSelection);
     fn fail(&mut self, failure: CaptureFailure);
+    /// Shows the paste toolbar for a long press. Default: ignored.
+    fn long_press(&mut self, _request: LongPressRequest) {}
 }
 
 /// Platform abstraction so tests can drive the worker deterministically.
@@ -653,6 +666,24 @@ pub fn process_job(
                 return;
             }
         }
+    }
+
+    // Long press is not a selection gesture: the reference pops a toolbar
+    // with a single paste button at the pointer, while the button is still
+    // held. Capturing here would always fail (nothing selected yet, and the
+    // clipboard fallback cannot copy while left mouse is down).
+    if job.trigger.gesture() == Some(GestureKind::LongPress) {
+        let source_app = job
+            .source_window
+            .and_then(|hwnd| backend.app_id_for_window(hwnd));
+        crate::log_event("long press toolbar shortcut=LongPress");
+        sink.long_press(LongPressRequest {
+            generation: job.generation,
+            trigger_pos: job.trigger_pos,
+            source_window: job.source_window,
+            source_app,
+        });
+        return;
     }
 
     stats.captures_started.fetch_add(1, Ordering::Relaxed);
@@ -1186,12 +1217,13 @@ mod tests {
         )
         .unwrap();
 
+        // Long press is handled separately (paste toolbar without capture), so
+        // only the selection gestures participate in this capture stress.
         let kinds = [
             GestureKind::Drag,
             GestureKind::DoubleClick,
             GestureKind::TripleClick,
             GestureKind::ShiftClick,
-            GestureKind::LongPress,
         ];
         let mut delivered_count = 0usize;
 
@@ -1402,6 +1434,81 @@ mod tests {
         assert_eq!(stats.blocked_blacklist, 1);
         assert_eq!(stats.captures_started, 1);
         assert_eq!(stats.delivered, 1);
+    }
+
+    #[test]
+    fn long_press_requests_paste_toolbar_without_capturing_selection() {
+        struct NoCaptureBackend;
+        impl CaptureBackend for NoCaptureBackend {
+            fn capture(&mut self, _: &SelectionOptions) -> platform::Result<PlatformSelection> {
+                panic!("long press must not capture a selection");
+            }
+            fn foreground_window(&mut self) -> Option<isize> {
+                Some(77)
+            }
+            fn app_id_for_window(&mut self, _: isize) -> Option<String> {
+                Some("C:\\Apps\\Note.exe".into())
+            }
+        }
+        struct LongPressSink {
+            long_presses: Sender<LongPressRequest>,
+            delivered: Sender<DeliveredSelection>,
+            failures: Sender<CaptureFailure>,
+        }
+        impl DeliverySink for LongPressSink {
+            fn deliver(&mut self, result: DeliveredSelection) {
+                let _ = self.delivered.send(result);
+            }
+            fn fail(&mut self, failure: CaptureFailure) {
+                let _ = self.failures.send(failure);
+            }
+            fn long_press(&mut self, request: LongPressRequest) {
+                let _ = self.long_presses.send(request);
+            }
+        }
+
+        let flags = Arc::new(RuntimeFlags::new(true));
+        let shared = PipelineShared::new(4, Arc::clone(&flags));
+        let (long_press_tx, long_press_rx) = mpsc::channel();
+        let (delivered_tx, delivered_rx) = mpsc::channel();
+        let (failures_tx, failures_rx) = mpsc::channel();
+        let mut sink = LongPressSink {
+            long_presses: long_press_tx,
+            delivered: delivered_tx,
+            failures: failures_tx,
+        };
+        let mut backend = NoCaptureBackend;
+        let settings = WorkerSettings {
+            force_get_selection: true,
+            wait_ms: 100,
+            poll_interval_ms: 5,
+            blacklist: Vec::new(),
+        };
+        let generation =
+            shared.submit_gesture(GestureKind::LongPress, Some(77), Point::new(12.0, 34.0), 9);
+        shared.queue.clear(); // drive process_job directly
+        let job = GestureJob {
+            generation,
+            trigger: TriggerKind::Gesture(GestureKind::LongPress),
+            source_window: Some(77),
+            trigger_pos: Point::new(12.0, 34.0),
+            submitted_at_ms: 9,
+        };
+        process_job(&shared, &settings, &mut backend, &mut sink, job);
+
+        let request = long_press_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("long press request");
+        assert_eq!(request.generation, generation);
+        assert_eq!(request.trigger_pos, Point::new(12.0, 34.0));
+        assert_eq!(request.source_window, Some(77));
+        assert_eq!(request.source_app.as_deref(), Some("C:\\Apps\\Note.exe"));
+        assert!(delivered_rx.try_recv().is_err());
+        assert!(failures_rx.try_recv().is_err());
+        let stats = shared.snapshot();
+        assert_eq!(stats.captures_started, 0);
+        assert_eq!(stats.delivered, 0);
+        assert_eq!(stats.capture_failed, 0);
     }
 
     #[test]

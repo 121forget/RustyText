@@ -2387,7 +2387,8 @@ mod tests {
     fn issue_mapping_links_fields_to_validation_paths() {
         let mut cfg = sample();
         cfg.settings.toolbar_action_count = 99;
-        cfg.prompts[0].provider.clear();
+        cfg.prompts[0].provider = "openai".into();
+        cfg.prompts[0].model.clear();
         cfg.shortcuts.get_mut("MouseClick+MouseMove").unwrap().rules[0].case = "nonsense".into();
         let issues = validate_config(&cfg);
         let long = issue_for_field(&cfg, &issues, "toolbar.action_count").unwrap();

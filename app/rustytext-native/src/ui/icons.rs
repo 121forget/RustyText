@@ -144,10 +144,9 @@ impl AppIcon {
                 env!("CARGO_MANIFEST_DIR"),
                 "/assets/icons/window.svg"
             )),
-            Self::Sun => include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/assets/icons/sun.svg"
-            )),
+            Self::Sun => {
+                include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/sun.svg"))
+            }
             Self::Moon => include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/assets/icons/moon.svg"

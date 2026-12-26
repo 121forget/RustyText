@@ -13,6 +13,7 @@ mod history;
 mod hooks;
 mod installed_apps;
 mod platform;
+mod preset;
 mod result_popup;
 mod script;
 mod support;
@@ -1527,6 +1528,20 @@ fn run_background(mode: RunMode) -> i32 {
     }
 
     let path = config_path();
+    match preset::apply_pending_preset(&path) {
+        Ok(Some(outcome)) => append_log(
+            &app_data_dir().join("native.log"),
+            &format!(
+                "preset applied mode={} merged={}",
+                outcome.mode, outcome.merged as u8
+            ),
+        ),
+        Ok(None) => {}
+        Err(err) => append_log(
+            &app_data_dir().join("native.log"),
+            &format!("preset skipped reason={err}"),
+        ),
+    }
     let config = match credential_store::load_config_secure(&path) {
         Ok(config) => config,
         Err(err) => {

@@ -29,6 +29,13 @@ RustyText is a native Windows text-selection toolbar rewritten and extended from
 
 ## Recent Updates
 
+### v0.5.2
+
+- **Long-press trigger**: fixed long-press not firing. It no longer goes through selection capture and instead opens a paste-only toolbar at the pointer; added a "Silent paste on long press" toggle that sends Ctrl+V immediately without showing the toolbar.
+- **General settings**: split into separate cards for Selection, Long press, Behavior and permissions, History, and Blacklist; script source fields now use a code editor with line numbers and syntax highlighting for Python / Shell / PowerShell / JavaScript.
+- **Install and uninstall**: the installer finish page now offers "Add or merge preset rules" or "Don't ask again", shown only until the preset choice has been handled; existing configs merge the preset by id/name while preserving current settings and credentials, fresh installs apply it directly, and the built-in preset contains no API credentials or custom providers. The uninstaller adds an optional "Also delete user configuration and data" choice.
+- **Import messages**: removed legacy TextGO format compatibility hints; unrecognized config files now consistently report a missing `schemaVersion`, while the legacy `longPressSilentPaste` setting is still imported.
+
 ### v0.5.1
 
 - **Selection keeps working while settings is open**: with the settings window left open, selecting text in other apps such as browsers and editors still shows the toolbar as usual; dragging inside the settings page's own controls does not trigger it. Previously opening settings paused all selection monitoring, and toolbar requests could not be shown until settings was closed.
@@ -92,7 +99,7 @@ Ask questions about selected text, paragraphs, or code. The result window stream
 
 ## Installation
 
-Download the latest `RustyText-0.5.1-setup.exe` from [Releases](https://github.com/121forget/RustyText/releases) and run the installer. You can launch RustyText directly from the final installer page.
+Download the latest `RustyText-0.5.2-setup.exe` from [Releases](https://github.com/121forget/RustyText/releases) and run the installer. You can launch RustyText directly from the final installer page.
 
 ## Relationship with TextGO
 

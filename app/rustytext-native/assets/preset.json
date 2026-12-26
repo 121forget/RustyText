@@ -1,0 +1,255 @@
+{
+  "schemaVersion": 1,
+  "shortcuts": {
+    "MouseClick+MouseMove": {
+      "mode": "toolbar",
+      "rules": [
+        {
+          "id": "r1",
+          "shortcut": "MouseClick+MouseMove",
+          "case": "",
+          "action": "copy",
+          "history": true
+        },
+        {
+          "id": "r2",
+          "shortcut": "MouseClick+MouseMove",
+          "case": "url",
+          "action": "open_urls"
+        },
+        {
+          "id": "r6",
+          "shortcut": "MouseClick+MouseMove",
+          "case": "path",
+          "action": "open_paths"
+        },
+        {
+          "id": "r3",
+          "shortcut": "MouseClick+MouseMove",
+          "case": "",
+          "action": "group-gf014bf7c",
+          "icon": "search"
+        },
+        {
+          "id": "r4",
+          "shortcut": "MouseClick+MouseMove",
+          "case": "",
+          "action": "prompt-翻译"
+        },
+        {
+          "id": "r5",
+          "shortcut": "MouseClick+MouseMove",
+          "case": "",
+          "action": "prompt-解释"
+        },
+        {
+          "id": "r7",
+          "shortcut": "MouseClick+MouseMove",
+          "case": "",
+          "action": "prompt-提问"
+        },
+        {
+          "id": "r8",
+          "shortcut": "MouseClick+MouseMove",
+          "case": "",
+          "action": "group-g6c712f54",
+          "icon": "text"
+        }
+      ]
+    }
+  },
+  "prompts": [
+    {
+      "id": "翻译",
+      "icon": "translate",
+      "provider": "deepseek",
+      "model": "deepseek-flash",
+      "prompt": "将{{selection}}内容翻译为 {{targetLanguage}}，\n保留 Markdown 结构、代码块和专有名词，不添加解释\n\n\n",
+      "targetLanguage": "en",
+      "chooseTranslationTarget": true
+    },
+    {
+      "id": "解释",
+      "icon": "explain",
+      "provider": "",
+      "model": "gpt-6-luna",
+      "prompt": "用简体中文和英语双语给出下面术语的词典式定义：一到两句话，只说明其类别归属与最关键特征。不要标题、前后缀、Markdown、举例或任何说明。只返回定义本身，中英文之间注意换行：\n{{selection}}"
+    },
+    {
+      "id": "提问",
+      "provider": "",
+      "model": "gpt-6-luna",
+      "prompt": "{{selection}}",
+      "questionMode": true
+    }
+  ],
+  "searchers": [
+    {
+      "id": "搜索",
+      "url": "https://www.bing.com/search?q={{selection}}"
+    },
+    {
+      "id": "抖音",
+      "url": "https://www.douyin.com/search/{{selection}}"
+    },
+    {
+      "id": "哔哩哔哩",
+      "url": "https://search.bilibili.com/all?keyword={{selection}}"
+    },
+    {
+      "id": "百度地图",
+      "url": "https://map.baidu.com/search/{{selection}}?querytype=s&wd={{selection}}"
+    },
+    {
+      "id": "Github",
+      "url": "https://github.com/search?q={{selection}}&type=repositories"
+    }
+  ],
+  "scripts": [
+    {
+      "id": "减少行缩进",
+      "icon": "TextOutdent",
+      "lang": "javascript",
+      "script": "function process(data) {\n  const text = data && data.selection;\n  if (typeof text !== 'string') {\n    throw new TypeError('selection must be a string');\n  }\n\n  return text\n    .split(/(\\r\\n|\\n|\\r)/)\n    .map((part, index) => {\n      if (index % 2 !== 0 || part.trim() === '') {\n        return part;\n      }\n      return part.startsWith('\\t') ? part.slice(1) : part.replace(/^ {1,4}/, '');\n    })\n    .join('');\n}\n"
+    },
+    {
+      "id": "增加行缩进",
+      "icon": "TextIndent",
+      "lang": "javascript",
+      "script": "function process(data) {\n  const text = data && data.selection;\n  if (typeof text !== 'string') {\n    throw new TypeError('selection must be a string');\n  }\n\n  return text\n    .split(/(\\r\\n|\\n|\\r)/)\n    .map((part, index) => (index % 2 === 0 && part.trim() !== '' ? `    ${part}` : part))\n    .join('');\n}\n"
+    },
+    {
+      "id": "使用资源管理器搜索",
+      "icon": "FileMagnifyingGlass",
+      "lang": "powershell",
+      "script": "$ErrorActionPreference = 'Stop'\n\nif ([string]::IsNullOrWhiteSpace($selection)) {\n  throw 'Query is empty'\n}\n\n$query = [Uri]::EscapeDataString($selection.Trim())\nStart-Process -FilePath ('search-ms:query=' + $query)\n"
+    },
+    {
+      "id": "朗读文本",
+      "icon": "SpeakerHigh",
+      "lang": "powershell",
+      "script": "$ErrorActionPreference = 'Stop'\n\nif ([string]::IsNullOrWhiteSpace($selection)) {\n  throw 'Text is empty'\n}\n\nAdd-Type -AssemblyName System.Speech\n$speaker = New-Object System.Speech.Synthesis.SpeechSynthesizer\ntry {\n  $speaker.SetOutputToDefaultAudioDevice()\n  $speaker.Speak($selection)\n} finally {\n  $speaker.Dispose()\n}\n"
+    }
+  ],
+  "regexps": [],
+  "predicates": [],
+  "models": [],
+  "providers": [],
+  "serviceThinking": {
+    "deepseek": {
+      "mode": "disabled",
+      "effort": "medium"
+    }
+  },
+  "settings": {
+    "appearanceMode": "dark",
+    "appIconPath": "",
+    "useUnifiedCornerRadius": true,
+    "unifiedCornerRadius": 12,
+    "settingsCornerRadius": 8,
+    "enabled": true,
+    "autoStart": true,
+    "showInSystemTray": true,
+    "forceGetSelection": true,
+    "longPress": true,
+    "longPressDuration": 1000,
+    "longPressSilentPaste": false,
+    "iBeamCursor": true,
+    "fullscreenPowerSaving": true,
+    "blacklist": [],
+    "toolbarActionCount": 6,
+    "toolbarSize": "small",
+    "toolbarScale": 88,
+    "toolbarPositionOffsetX": 0,
+    "toolbarPositionOffsetY": 0,
+    "toolbarPosition": "bottom-right",
+    "toolbarCornerRadius": 12,
+    "toolbarOpacity": 80,
+    "toolbarAnimation": "fade",
+    "toolbarAnimationDuration": 100,
+    "toolbarHideOnScroll": true,
+    "toolbarShowText": true,
+    "toolbarAutoHide": true,
+    "toolbarAutoHideDelay": 5,
+    "popupCornerRadius": 12,
+    "popupOpacity": 85,
+    "popupFontSize": 14,
+    "popupLineWrapping": true,
+    "historySize": 5,
+    "editorJumpToolbarAutoAdd": true
+  },
+  "actionGroups": [
+    {
+      "id": "g6c712f54",
+      "name": "文本处理",
+      "actions": [
+        {
+          "action": "start_case"
+        },
+        {
+          "action": "upper_case"
+        },
+        {
+          "action": "lower_case"
+        },
+        {
+          "action": "reverse"
+        },
+        {
+          "action": "ltrim"
+        },
+        {
+          "action": "rtrim"
+        },
+        {
+          "action": "script-减少行缩进"
+        },
+        {
+          "action": "script-增加行缩进"
+        }
+      ]
+    },
+    {
+      "id": "gf014bf7c",
+      "name": "搜索",
+      "actions": [
+        {
+          "action": "searcher-搜索"
+        },
+        {
+          "action": "searcher-抖音"
+        },
+        {
+          "action": "searcher-哔哩哔哩"
+        },
+        {
+          "action": "searcher-百度地图"
+        },
+        {
+          "action": "searcher-Github"
+        }
+      ]
+    },
+    {
+      "id": "ge2b7a384",
+      "name": "搜索",
+      "actions": [
+        {
+          "action": "searcher-搜索"
+        },
+        {
+          "action": "searcher-哔哩哔哩"
+        },
+        {
+          "action": "searcher-抖音"
+        },
+        {
+          "action": "searcher-Github"
+        },
+        {
+          "action": "searcher-百度地图"
+        }
+      ]
+    }
+  ]
+}

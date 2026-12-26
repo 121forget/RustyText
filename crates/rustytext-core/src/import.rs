@@ -333,7 +333,10 @@ fn collect_native_report(
         let (status, message) = if searcher.browser.as_deref().is_some_and(|b| !b.is_empty()) {
             (
                 ImportStatus::Supported,
-                format!("浏览器 {} 与搜索 URL 保留", searcher.browser.as_deref().unwrap_or("")),
+                format!(
+                    "浏览器 {} 与搜索 URL 保留",
+                    searcher.browser.as_deref().unwrap_or("")
+                ),
             )
         } else {
             (ImportStatus::Supported, "搜索 URL 保留".to_string())
@@ -585,7 +588,8 @@ fn map_legacy_settings(
                             }
                         ),
                         ImportStatus::Supported,
-                        if let Some(browser) = searcher.browser.as_deref().filter(|b| !b.is_empty()) {
+                        if let Some(browser) = searcher.browser.as_deref().filter(|b| !b.is_empty())
+                        {
                             format!("浏览器 {browser} 与搜索 URL 保留")
                         } else {
                             "搜索 URL 保留".to_string()
@@ -815,6 +819,26 @@ fn map_legacy_settings(
                         "长按时长（毫秒）",
                         ImportStatus::Converted,
                         "非数值已忽略",
+                    );
+                }
+            }
+            "longPressSilentPaste" => {
+                if let Some(v) = value.as_bool() {
+                    config.settings.long_press_silent_paste = v;
+                    item(
+                        items,
+                        "settings.longPressSilentPaste",
+                        "静默触发粘贴",
+                        ImportStatus::Supported,
+                        "已导入",
+                    );
+                } else {
+                    item(
+                        items,
+                        "settings.longPressSilentPaste",
+                        "静默触发粘贴",
+                        ImportStatus::Converted,
+                        "非布尔值已忽略",
                     );
                 }
             }
@@ -1587,7 +1611,7 @@ pub fn import_detailed(json_text: &str) -> Result<DetailedImportReport, String> 
         });
     }
 
-    Err("无法识别的配置格式（既无 schemaVersion，也不是旧版 TextGO 设置）".into())
+    Err("无法识别的配置文件（缺少 schemaVersion）".into())
 }
 
 /// Extract the legacy export wrapper from a JSON document, if present. Used
