@@ -39,8 +39,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY, WM_ERASEBKGND,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 /// `WM_MOUSELEAVE` is not exported by windows-sys 0.61.
@@ -2152,22 +2152,22 @@ unsafe fn execute_entry(hwnd: HWND, state: &mut ToolbarWindowState, entry: Toolb
             }
             let request = pending_prompt
                 .map(|draft| ResultRequest::PendingPrompt(Arc::from(draft)))
-                .or_else(|| ai_session_id.map(|id| ResultRequest::Session {
-                    id,
-                    source: source.clone(),
-                }))
+                .or_else(|| {
+                    ai_session_id.map(|id| ResultRequest::Session {
+                        id,
+                        source: source.clone(),
+                    })
+                })
                 .or_else(|| popup_text.map(|text| ResultRequest::Text { text, source }));
             if let Some(request) = request {
-                if let Err(err) =
-                    open_result(
-                        state,
-                        request,
-                        &entry.label,
-                        anchor,
-                        &config.settings,
-                        Some(rerun),
-                    )
-                {
+                if let Err(err) = open_result(
+                    state,
+                    request,
+                    &entry.label,
+                    anchor,
+                    &config.settings,
+                    Some(rerun),
+                ) {
                     crate::log_event(&err);
                     show_error_for_state(hwnd, state, "无法打开结果弹窗");
                 }
@@ -2684,6 +2684,9 @@ mod tests {
             }
             fn get_clipboard_text(&mut self) -> String {
                 String::new()
+            }
+            fn send_paste(&mut self) -> Result<(), String> {
+                unreachable!()
             }
             fn open_target(&mut self, _: &str) -> Result<(), String> {
                 unreachable!()

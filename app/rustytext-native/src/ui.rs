@@ -24,7 +24,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState,
+};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Theme, ThemeMode};
@@ -46,8 +48,8 @@ use rustytext_core::constants::{
 };
 use rustytext_core::import::{import_detailed, DetailedImportReport, ImportStatus};
 use rustytext_core::model::{
-    AppearanceMode, ConfigFile, ExecutionMode, Rule, Settings, ThinkingEffort, ThinkingMode,
-    ToolbarAnimation, ToolbarPosition, NATURAL_CASES,
+    AppearanceMode, ConfigFile, ExecutionMode, Rule, ScriptLang, Settings, ThinkingEffort,
+    ThinkingMode, ToolbarAnimation, ToolbarPosition, NATURAL_CASES,
 };
 
 use settings_model::{
@@ -169,6 +171,7 @@ enum ToggleTarget {
     ShowInSystemTray,
     ForceGetSelection,
     LongPress,
+    LongPressSilentPaste,
     IBeamCursor,
     FullscreenSaving,
     ToolbarHideOnScroll,
@@ -212,6 +215,8 @@ struct SettingsView {
     #[cfg(test)]
     prompt_menu_probe: Option<std::rc::Rc<std::cell::Cell<Option<Point<Pixels>>>>>,
     prompt_editors: HashMap<String, Entity<TextareaState>>,
+    /// Source-code editors with line-number gutters for script fields.
+    code_editors: HashMap<String, Entity<EditorState>>,
     prompt_sliders: HashMap<String, Entity<SliderState>>,
     history: Option<Arc<crate::history::HistoryHandle>>,
     /// Open inline picker for one rule cell: `(shortcut, rule index, kind)`.
@@ -385,11 +390,7 @@ fn append_custom_items(target: &mut ConfigFile, tab: Tab, source: ConfigFile) ->
 
 /// Build a native configuration document containing only the selected rows of
 /// one custom list, preserving their original order for round-trip import.
-fn selected_custom_config(
-    source: &ConfigFile,
-    tab: Tab,
-    selected: &HashSet<usize>,
-) -> ConfigFile {
+fn selected_custom_config(source: &ConfigFile, tab: Tab, selected: &HashSet<usize>) -> ConfigFile {
     let mut out = ConfigFile {
         schema_version: 1,
         ..Default::default()
@@ -490,10 +491,7 @@ mod custom_list_tests {
     fn deleting_custom_row_keeps_editor_and_selection_aligned() {
         let tab = Tab::Prompts;
         assert_eq!(custom_editor_after_remove(None, tab, 2), None);
-        assert_eq!(
-            custom_editor_after_remove(Some((tab, 2)), tab, 2),
-            None
-        );
+        assert_eq!(custom_editor_after_remove(Some((tab, 2)), tab, 2), None);
         assert_eq!(
             custom_editor_after_remove(Some((tab, 3)), tab, 2),
             Some((tab, 2))
@@ -624,6 +622,7 @@ impl SettingsView {
             #[cfg(test)]
             prompt_menu_probe: None,
             prompt_editors: HashMap::new(),
+            code_editors: HashMap::new(),
             prompt_sliders: HashMap::new(),
             history: init.history,
             picker: None,
@@ -761,9 +760,9 @@ impl SettingsView {
                 window.prevent_default();
                 cx.stop_propagation();
             })
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.toggle_titlebar_appearance(window, cx)
-            }))
+            .on_click(
+                cx.listener(|this, _, window, cx| this.toggle_titlebar_appearance(window, cx)),
+            )
             .child(icon.svg(16.0, rgb(palette.text_soft)))
             .into_any_element()
     }
@@ -775,6 +774,7 @@ impl SettingsView {
         self.inputs.clear();
         self.subs.clear();
         self.prompt_editors.clear();
+        self.code_editors.clear();
         self.prompt_sliders.clear();
         self.subs.push(
             cx.subscribe(&self.prompt_model_filter, |this, _, event, cx| {
@@ -817,6 +817,37 @@ impl SettingsView {
                         }
                     }));
                 self.prompt_editors.insert(spec.key, editor);
+                continue;
+            }
+            if spec.key.ends_with(":script") {
+                let language: &'static str = spec
+                    .key
+                    .strip_prefix("script:")
+                    .and_then(|rest| rest.split(':').next())
+                    .and_then(|index| index.parse::<usize>().ok())
+                    .and_then(|index| self.draft.scripts.get(index))
+                    .map(|script| match script.lang {
+                        Some(ScriptLang::Python) => "python",
+                        Some(ScriptLang::Shell) => "bash",
+                        Some(ScriptLang::Powershell) => "ps1",
+                        Some(ScriptLang::Javascript) | None => "javascript",
+                    })
+                    .unwrap_or("javascript");
+                let editor = cx.new(|cx| {
+                    EditorState::new(window, cx)
+                        .language(language)
+                        .soft_wrap(false)
+                        .default_value(spec.value)
+                        .placeholder(spec.placeholder)
+                });
+                let key = spec.key.clone();
+                self.subs
+                    .push(cx.subscribe(&editor, move |this, editor, event, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            this.on_field_change(&key, editor.read(cx).value().to_string(), cx);
+                        }
+                    }));
+                self.code_editors.insert(spec.key, editor);
                 continue;
             }
             let entity = cx.new(|cx| {
@@ -1052,6 +1083,9 @@ impl SettingsView {
             ToggleTarget::ShowInSystemTray => s.show_in_system_tray = !s.show_in_system_tray,
             ToggleTarget::ForceGetSelection => s.force_get_selection = !s.force_get_selection,
             ToggleTarget::LongPress => s.long_press = !s.long_press,
+            ToggleTarget::LongPressSilentPaste => {
+                s.long_press_silent_paste = !s.long_press_silent_paste
+            }
             ToggleTarget::IBeamCursor => s.i_beam_cursor = !s.i_beam_cursor,
             ToggleTarget::FullscreenSaving => {
                 s.fullscreen_power_saving = !s.fullscreen_power_saving
@@ -1103,7 +1137,9 @@ impl SettingsView {
                 .text_color(rgb(palette.text_soft))
                 .child(label.to_string()),
         );
-        if let Some(entity) = self.prompt_editors.get(key) {
+        if let Some(entity) = self.code_editors.get(key) {
+            col = col.child(Editor::new(entity).h(px(260.0)).w_full());
+        } else if let Some(entity) = self.prompt_editors.get(key) {
             col = col.child(Textarea::new(entity).w_full());
         } else if let Some(entity) = self.inputs.get(key) {
             col = col.child(Input::new(entity).w_full());
@@ -1779,28 +1815,26 @@ impl SettingsView {
                     },
                     Err(err) => Err(Banner::err(format!("读取导入文件失败：{err}"))),
                 };
-            let _ = view.update_in(cx, |this, window, cx| {
-                match outcome {
-                    Ok(config) => {
-                        let added = append_custom_items(&mut this.draft, tab, config);
-                        this.banner = Some(if added == 0 {
-                            Banner::ok(format!("文件中没有可导入的「{}」条目", tab.label()))
-                        } else {
-                            Banner::ok(format!(
-                                "已导入 {added} 条「{}」条目；保存后生效",
-                                tab.label()
-                            ))
-                        });
-                        if added > 0 {
-                            this.rebuild_inputs(window, cx);
-                        } else {
-                            cx.notify();
-                        }
-                    }
-                    Err(banner) => {
-                        this.banner = Some(banner);
+            let _ = view.update_in(cx, |this, window, cx| match outcome {
+                Ok(config) => {
+                    let added = append_custom_items(&mut this.draft, tab, config);
+                    this.banner = Some(if added == 0 {
+                        Banner::ok(format!("文件中没有可导入的「{}」条目", tab.label()))
+                    } else {
+                        Banner::ok(format!(
+                            "已导入 {added} 条「{}」条目；保存后生效",
+                            tab.label()
+                        ))
+                    });
+                    if added > 0 {
+                        this.rebuild_inputs(window, cx);
+                    } else {
                         cx.notify();
                     }
+                }
+                Err(banner) => {
+                    this.banner = Some(banner);
+                    cx.notify();
                 }
             });
         })
@@ -1810,11 +1844,7 @@ impl SettingsView {
     /// Export rows selected with the row-leading ○ as a native config JSON
     /// that can be imported back into the same list.
     fn export_selected_custom_items(&mut self, tab: Tab, cx: &mut Context<Self>) {
-        let selected = self
-            .custom_selected
-            .get(&tab)
-            .cloned()
-            .unwrap_or_default();
+        let selected = self.custom_selected.get(&tab).cloned().unwrap_or_default();
         if selected.is_empty() {
             self.banner = Some(Banner::err("请先点击行首 ○ 选中要导出的条目"));
             cx.notify();
@@ -2141,33 +2171,27 @@ impl SettingsView {
 
     fn general_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
-        let enabled = self.draft.settings.enabled;
-        let force = self.draft.settings.force_get_selection;
-        let long_press = self.draft.settings.long_press;
-        let ibeam = self.draft.settings.i_beam_cursor;
-        let auto_start = self.draft.settings.auto_start;
-        let show_in_system_tray = self.draft.settings.show_in_system_tray;
         let card_listen = card(palette, Theme::global(cx))
             .child(section_title(palette, "运行与划词"))
             .child(settings_subheading(palette, "划词监听"))
             .child(self.toggle_control(
                 "toggle-enabled",
                 "划词监听",
-                enabled,
+                self.draft.settings.enabled,
                 ToggleTarget::Enabled,
                 cx,
             ))
             .child(self.toggle_control(
                 "toggle-force",
                 "强制获取选区（UIA 失败时走剪贴板回退）",
-                force,
+                self.draft.settings.force_get_selection,
                 ToggleTarget::ForceGetSelection,
                 cx,
             ))
             .child(self.toggle_control(
                 "toggle-ibeam",
                 "仅 I-beam 光标触发鼠标手势",
-                ibeam,
+                self.draft.settings.i_beam_cursor,
                 ToggleTarget::IBeamCursor,
                 cx,
             ))
@@ -2177,29 +2201,42 @@ impl SettingsView {
                 self.draft.settings.fullscreen_power_saving,
                 ToggleTarget::FullscreenSaving,
                 cx,
-            ))
+            ));
+
+        let card_long_press = card(palette, Theme::global(cx))
+            .child(section_title(palette, "长按触发"))
             .child(self.toggle_control(
                 "toggle-longpress",
                 "长按触发",
-                long_press,
+                self.draft.settings.long_press,
                 ToggleTarget::LongPress,
                 cx,
             ))
             .child(self.field_row("general.long_press_duration"))
-            .child(self.hint("长按时长范围 500–2000 毫秒；启用长按后按住 I-beam 区域触发。"))
-            .child(settings_divider(palette))
-            .child(settings_subheading(palette, "启动选项"))
+            .child(self.toggle_control(
+                "toggle-longpress-silent-paste",
+                "静默触发粘贴",
+                self.draft.settings.long_press_silent_paste,
+                ToggleTarget::LongPressSilentPaste,
+                cx,
+            ))
+            .child(self.hint(
+                "长按时长范围 500–2000 毫秒；启用长按后按住 I-beam 区域触发。开启「静默触发粘贴」后直接粘贴剪贴板内容，不弹出工具栏。",
+            ));
+
+        let card_permission = card(palette, Theme::global(cx))
+            .child(section_title(palette, "行为权限"))
             .child(self.toggle_control(
                 "toggle-autostart",
                 "开机自启动",
-                auto_start,
+                self.draft.settings.auto_start,
                 ToggleTarget::AutoStart,
                 cx,
             ))
             .child(self.toggle_control(
                 "toggle-system-tray",
                 "在系统托盘显示",
-                show_in_system_tray,
+                self.draft.settings.show_in_system_tray,
                 ToggleTarget::ShowInSystemTray,
                 cx,
             ))
@@ -2245,6 +2282,8 @@ impl SettingsView {
             .flex_col()
             .gap_4()
             .child(card_listen)
+            .child(card_long_press)
+            .child(card_permission)
             .child(card_blacklist)
             .child(self.config_card(cx))
             .child(card_history)
@@ -3824,8 +3863,40 @@ impl SettingsView {
             }),
         ));
 
-        let mut register = card(palette, Theme::global(cx))
+        let long_press_toggle = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette.muted))
+                    .child("启动长按"),
+            )
+            .child(
+                switch(
+                    palette,
+                    "shortcut-longpress",
+                    self.draft.settings.long_press,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.apply_toggle(ToggleTarget::LongPress);
+                    cx.notify();
+                })),
+            );
+        let register_header = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
             .child(section_title(palette, "注册全局快捷方式"))
+            .child(long_press_toggle);
+
+        let mut register = card(palette, Theme::global(cx))
+            .child(register_header)
             .child(self.hint(
                 "内置鼠标手势可一键添加；点击「自定义」后按下键盘快捷键，或做鼠标手势，识别无误后点击「确认保存」。",
             ))
@@ -4872,7 +4943,9 @@ impl SettingsView {
             .w_full()
             .text_xs()
             .text_color(rgb(palette.muted))
-            .child("开启后可在下方多选动作，组内每项默认跟随动作输出；工具栏左键展开、右键直接执行第 1 项");
+            .child(
+            "开启后可在下方多选动作，组内每项默认跟随动作输出；工具栏左键展开、右键直接执行第 1 项",
+        );
 
         let name_key = self.group_name_key(name, index);
         let mut card = div()
@@ -5297,16 +5370,13 @@ impl SettingsView {
                     .items_center()
                     .gap_2()
                     .child(section_title(palette, tab.label()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(palette.muted))
-                            .child(if selected_rows.is_empty() {
-                                format!("{count} 项")
-                            } else {
-                                format!("{count} 项 · 已选 {}", selected_rows.len())
-                            }),
-                    ),
+                    .child(div().text_xs().text_color(rgb(palette.muted)).child(
+                        if selected_rows.is_empty() {
+                            format!("{count} 项")
+                        } else {
+                            format!("{count} 项 · 已选 {}", selected_rows.len())
+                        },
+                    )),
             )
             .child(
                 div()
@@ -5321,9 +5391,9 @@ impl SettingsView {
                             AppIcon::Import,
                             "导入条目",
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.import_custom_items(tab, cx)
-                        })),
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.import_custom_items(tab, cx)),
+                        ),
                     )
                     .child(
                         icon_button_labeled(
@@ -5482,11 +5552,14 @@ impl SettingsView {
                     } else {
                         AppIcon::Circle
                     })
-                    .svg(14.0, rgb(if checked {
-                        palette.accent
-                    } else {
-                        palette.muted
-                    })),
+                    .svg(
+                        14.0,
+                        rgb(if checked {
+                            palette.accent
+                        } else {
+                            palette.muted
+                        }),
+                    ),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let rows = this.custom_selected.entry(tab).or_default();
@@ -5505,8 +5578,7 @@ impl SettingsView {
                 .child(AppIcon::Trash.svg(14.0, rgb(palette.muted)))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     remove_item(&mut this.draft, index);
-                    this.custom_editor =
-                        custom_editor_after_remove(this.custom_editor, tab, index);
+                    this.custom_editor = custom_editor_after_remove(this.custom_editor, tab, index);
                     if let Some(rows) = this.custom_selected.get_mut(&tab) {
                         *rows = custom_selection_after_remove(rows, index);
                     }
@@ -7288,7 +7360,7 @@ impl SettingsView {
             .child(settings_divider(palette))
             .child(settings_subheading(palette, "导入配置"))
             .child(self.hint(
-                "支持原生配置、旧版 TextGO 导出文件（appName/appVersion/osType/settings 包装）与旧版设置对象。导入先生成逐项报告，不会在应用前修改当前配置；不支持的规则/定义仍保留在配置中并明确标注，不会静默丢弃。",
+                "支持导入 RustyText 原生配置 JSON。导入先生成逐项报告，不会在应用前修改当前配置；不支持的规则/定义仍保留在配置中并明确标注，不会静默丢弃。",
             ))
             .child(
                 button_with_icon(palette, "pick-import", AppIcon::Import, "选择 JSON 文件并生成报告…", true)
@@ -8783,5 +8855,4 @@ mod appearance_tests {
         apply_appearance_choice(&mut settings, AppearancePicker::Animation, "none");
         assert_eq!(settings.toolbar_animation, ToolbarAnimation::None);
     }
-
 }

@@ -433,7 +433,7 @@ pub struct CustomProvider {
     pub name: String,
     #[serde(default)]
     pub base_url: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub api_key: String,
 }
 
@@ -561,6 +561,10 @@ pub struct Settings {
     /// Reference `longPressDuration` in milliseconds (500..=2000 in the UI).
     #[serde(default = "default_long_press_duration")]
     pub long_press_duration: i64,
+    /// When enabled, a long press pastes directly via Ctrl+V without showing
+    /// the paste toolbar.
+    #[serde(default)]
+    pub long_press_silent_paste: bool,
     /// Reference `iBeamCursor`: require an I-beam cursor for mouse gestures.
     #[serde(default = "default_true")]
     pub i_beam_cursor: bool,
@@ -732,6 +736,7 @@ impl Default for Settings {
             force_get_selection: true,
             long_press: false,
             long_press_duration: default_long_press_duration(),
+            long_press_silent_paste: false,
             i_beam_cursor: true,
             fullscreen_power_saving: true,
             blacklist: Vec::new(),

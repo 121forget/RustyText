@@ -231,10 +231,16 @@ struct Revision {
 pub type RerunHook = Arc<dyn Fn(&str) -> Result<ActionReport, String> + Send + Sync>;
 
 pub enum ResultRequest {
-    Session { id: u64, source: String },
+    Session {
+        id: u64,
+        source: String,
+    },
     PendingPrompt(Arc<PendingPrompt>),
     /// Plain text result from a built-in text action, shown in the same window.
-    Text { text: String, source: String },
+    Text {
+        text: String,
+        source: String,
+    },
 }
 
 struct WindowState {
@@ -344,7 +350,14 @@ impl WindowState {
         place(PIN, true, pad, self.px(10), header_w, header_h);
         let has_rerun = self.rerun.is_some();
         let rerun_left = right - header_w - gap - header_w;
-        place(RERUN, has_rerun, rerun_left, self.px(10), header_w, header_h);
+        place(
+            RERUN,
+            has_rerun,
+            rerun_left,
+            self.px(10),
+            header_w,
+            header_h,
+        );
         place(
             CLOSE,
             true,
@@ -478,10 +491,7 @@ impl WindowState {
     /// Shared horizontal bounds of the editable source and output boxes.
     fn field_bounds(&self) -> (i32, i32) {
         let pad = self.px(INSET);
-        (
-            pad + self.px(10),
-            self.width - pad - self.px(SCROLL_AREA),
-        )
+        (pad + self.px(10), self.width - pad - self.px(SCROLL_AREA))
     }
 
     fn source_height(&self) -> i32 {
@@ -546,8 +556,8 @@ impl WindowState {
         let (left, source_right) = self.field_bounds();
         let candidate_w = (source_right - left).max(1);
         let text = unsafe { read_text(self.active_source(hwnd)) };
-        let show_toggle = self.source_expanded.get()
-            || self.source_needs_toggle(hwnd, &text, candidate_w);
+        let show_toggle =
+            self.source_expanded.get() || self.source_needs_toggle(hwnd, &text, candidate_w);
         unsafe {
             let width = candidate_w;
             let single_h = self.source_single_h.min(source_h);
@@ -637,10 +647,7 @@ impl WindowState {
         } else {
             self.can_follow.set(false);
             unsafe {
-                set_text(
-                    GetDlgItem(hwnd, STATUS),
-                    "结果已不可用，请重新运行此动作。",
-                );
+                set_text(GetDlgItem(hwnd, STATUS), "结果已不可用，请重新运行此动作。");
             }
             self.controls(hwnd);
         }
@@ -670,7 +677,9 @@ impl WindowState {
         }
         rendered.push_str(result);
         let previous = *self.revision.borrow();
-        let new_turn = previous.as_ref().is_some_and(|prev| prev.generation != revision.generation);
+        let new_turn = previous
+            .as_ref()
+            .is_some_and(|prev| prev.generation != revision.generation);
         let overwrite = new_turn || !self.output_dirty.get();
         unsafe {
             let body = GetDlgItem(hwnd, BODY);
@@ -985,9 +994,11 @@ impl WindowState {
                 .map_err(ActionError::from_ai_start)
         } else if let Some(draft) = self.pending.borrow().as_ref() {
             let source = self.source_text.borrow().clone();
-            draft
-                .with_selection(&source)
-                .send_question(question, &self.engine, self.history.as_ref())
+            draft.with_selection(&source).send_question(
+                question,
+                &self.engine,
+                self.history.as_ref(),
+            )
         } else {
             return;
         };
@@ -1157,11 +1168,9 @@ impl ResultPopup {
         let ui_font = make_font(px(13));
         let body_font = make_font(px(settings.popup_font_size.clamp(12, 18) as i32));
         let source_single_h = (font_line_height(ui_font) + px(4)).clamp(px(18), px(30));
-        let field_radius = px(
-            settings
-                .effective_popup_corner_radius()
-                .clamp(0, POPUP_CORNER_RADIUS_MAX) as i32,
-        );
+        let field_radius = px(settings
+            .effective_popup_corner_radius()
+            .clamp(0, POPUP_CORNER_RADIUS_MAX) as i32);
         let data = Box::new(WindowState {
             palette,
             engine,
@@ -1335,7 +1344,12 @@ impl ResultPopup {
             SendMessageW(body, EM_SETMARGINS, 3, margins | margins << 16);
             let source_margins = px(6) as LPARAM;
             for edit in [source_single, source] {
-                SendMessageW(edit, EM_SETMARGINS, 3, source_margins | source_margins << 16);
+                SendMessageW(
+                    edit,
+                    EM_SETMARGINS,
+                    3,
+                    source_margins | source_margins << 16,
+                );
             }
             let question_margins = px(8) as LPARAM;
             SendMessageW(
@@ -3374,13 +3388,20 @@ mod tests {
                 GetWindowRect(GetDlgItem(popup.hwnd, SOURCE_SINGLE), &mut single_rect),
                 0
             );
-            assert_ne!(GetWindowRect(GetDlgItem(popup.hwnd, BODY), &mut body_rect), 0);
-            let bar_center = popup_rect.top
-                + popup.data.px(73)
-                + popup.data.source_height() / 2;
+            assert_ne!(
+                GetWindowRect(GetDlgItem(popup.hwnd, BODY), &mut body_rect),
+                0
+            );
+            let bar_center = popup_rect.top + popup.data.px(73) + popup.data.source_height() / 2;
             assert_eq!((single_rect.top + single_rect.bottom) / 2, bar_center);
-            assert_eq!(body_rect.left, single_rect.left, "source and output boxes must align on the left");
-            assert_eq!(body_rect.right, single_rect.right, "source and output boxes must align on the right");
+            assert_eq!(
+                body_rect.left, single_rect.left,
+                "source and output boxes must align on the left"
+            );
+            assert_eq!(
+                body_rect.right, single_rect.right,
+                "source and output boxes must align on the right"
+            );
         }
 
         popup.test_set_source("修改后的原文");
@@ -3519,12 +3540,21 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_ne!(unsafe { IsWindowVisible(GetDlgItem(popup.hwnd, TARGET)) }, 0);
+        assert_ne!(
+            unsafe { IsWindowVisible(GetDlgItem(popup.hwnd, TARGET)) },
+            0
+        );
         popup.test_choose(NATURAL_CASES[0].0);
         popup.test_translate();
         assert!(popup.data.session_id.get().is_some());
-        assert_ne!(unsafe { IsWindowVisible(GetDlgItem(popup.hwnd, TARGET)) }, 0);
-        assert_eq!(unsafe { IsWindowVisible(GetDlgItem(popup.hwnd, TRANSLATE)) }, 0);
+        assert_ne!(
+            unsafe { IsWindowVisible(GetDlgItem(popup.hwnd, TARGET)) },
+            0
+        );
+        assert_eq!(
+            unsafe { IsWindowVisible(GetDlgItem(popup.hwnd, TRANSLATE)) },
+            0
+        );
         assert_ne!(unsafe { IsWindowVisible(GetDlgItem(popup.hwnd, COPY)) }, 0);
         for _ in 0..40 {
             popup.sync();
@@ -3546,8 +3576,14 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         assert_eq!(popup.test_texts().1, "translated-zh");
-        assert_ne!(unsafe { IsWindowVisible(GetDlgItem(popup.hwnd, TARGET)) }, 0);
-        assert_eq!(unsafe { IsWindowVisible(GetDlgItem(popup.hwnd, TRANSLATE)) }, 0);
+        assert_ne!(
+            unsafe { IsWindowVisible(GetDlgItem(popup.hwnd, TARGET)) },
+            0
+        );
+        assert_eq!(
+            unsafe { IsWindowVisible(GetDlgItem(popup.hwnd, TRANSLATE)) },
+            0
+        );
         popup.test_close();
     }
 

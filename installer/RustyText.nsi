@@ -17,7 +17,7 @@
 Unicode true
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.5.1"
+  !define APP_VERSION "0.5.2"
 !endif
 !ifndef SOURCE_EXE
   !define SOURCE_EXE "..\target\release\rustytext.exe"
@@ -33,6 +33,10 @@ Unicode true
 !define APP_EXE "rustytext.exe"
 !define APP_ICON "RustyText.ico"
 !define APP_ICON_SOURCE "..\app\rustytext-native\assets\app.ico"
+!define PRESET_FILE "preset.json"
+!define PRESET_SOURCE "..\app\rustytext-native\assets\preset.json"
+!define PRESET_REQUEST_FILE "preset-request.json"
+!define PRESET_APPLIED_FILE "preset-applied.json"
 ; Must match TRAY_CLASS in app/rustytext-native/src/main.rs, including in older builds.
 !define TRAY_CLASS "RustyTextTrayWindow"
 !define APP_ID "top.xylitol.rustytext"
@@ -48,6 +52,10 @@ Unicode true
 !endif
 !ifndef PROGRAMS_DIR
   !define PROGRAMS_DIR "$SMPROGRAMS"
+!endif
+; Can be overridden at compile time for isolated verification builds.
+!ifndef APPDATA_DIR
+  !define APPDATA_DIR "$APPDATA"
 !endif
 !ifndef DESKTOP_DIR
   !define DESKTOP_DIR "$DESKTOP"
@@ -80,6 +88,7 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "GPL-3.0-or-later"
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
 !include "Sections.nsh"
+!include "nsDialogs.nsh"
 
 !define MUI_ICON "${APP_ICON_SOURCE}"
 !define MUI_UNICON "${APP_ICON_SOURCE}"
@@ -96,11 +105,16 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "GPL-3.0-or-later"
 !define MUI_COMPONENTSPAGE_NODESC
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
+; Post-install preset choice on the Finish page. Shown until the preset has
+; been successfully applied by the app or the user opted out ("不再提示").
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW PresetFinishShow
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE PresetFinishLeave
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "立即启动 ${APP_NAME}"
 !insertmacro MUI_PAGE_FINISH
 
 !insertmacro MUI_UNPAGE_CONFIRM
+UninstPage custom un.DeleteDataPageShow un.DeleteDataPageLeave
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_UNPAGE_FINISH
 
@@ -111,6 +125,14 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "GPL-3.0-or-later"
 ; removal of a previous entry when upgrading. The settings page stores the
 ; preference, but the installer owns the actual registry entry.
 Var AutostartChoice
+Var PresetChoice
+Var ShowPresetPage
+Var PresetMode
+Var PresetSkipped
+Var PresetApplyRadio
+Var PresetSkipRadio
+Var DeleteDataChoice
+Var DeleteDataCheckbox
 
 Function ParseAutostart
   ; An explicit /AUTOSTART=0 or =1 overrides the existing state.
@@ -123,6 +145,20 @@ Function ParseAutostart
     StrCpy $AutostartChoice $R1
   ${EndIf}
   done_autostart:
+FunctionEnd
+
+; Unattended installs can supply /PRESET=1 or /PRESET=0 to make the same
+; decision as the Finish page radio buttons without interactive UI.
+Function ParsePreset
+  StrCpy $PresetChoice ""
+  ${GetParameters} $R0
+  ${GetOptions} $R0 "/PRESET=" $R1
+  IfErrors preset_parse_done
+  ${If} $R1 == "0"
+  ${OrIf} $R1 == "1"
+    StrCpy $PresetChoice $R1
+  ${EndIf}
+  preset_parse_done:
 FunctionEnd
 
 ; Ask only windows belonging to the executable we're about to replace. Don't
@@ -181,6 +217,8 @@ Section "RustyText 主程序（必选）" SEC_MAIN
   IfErrors install_failed
   File /oname=${APP_ICON} "${APP_ICON_SOURCE}"
   IfErrors install_failed
+  File /oname=${PRESET_FILE} "${PRESET_SOURCE}"
+  IfErrors install_failed
   SetOverwrite on
   WriteUninstaller "$INSTDIR\uninstall.exe"
   IfErrors install_failed
@@ -213,6 +251,13 @@ Section "RustyText 主程序（必选）" SEC_MAIN
       WriteRegStr HKCU "${RUN_KEY}" "${APP_NAME}" '"$INSTDIR\${APP_EXE}" --autostart'
     ${EndIf}
   ${EndIf}
+
+  ; Unattended installs with an explicit /PRESET= choice apply the same
+  ; decision without showing the Finish page checkbox.
+  StrCmp $ShowPresetPage "1" 0 preset_silent_done
+  StrCmp $PresetChoice "" preset_silent_done
+  Call WritePresetDecision
+  preset_silent_done:
 
   Goto install_done
 
@@ -269,6 +314,121 @@ Function .onInit
   ${GetParameters} $R0
   !insertmacro ShortcutOption STARTMENUSHORTCUT ${SEC_START_MENU}
   !insertmacro ShortcutOption DESKTOPSHORTCUT ${SEC_DESKTOP}
+  Call ParseAutostart
+  Call ParsePreset
+
+  ; Resolve install directory before checking for a previous installation.
+  ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
+  StrCmp $0 "" preset_init_check
+  StrCpy $INSTDIR $0
+
+  preset_init_check:
+  ReadRegStr $PresetSkipped HKCU "${UNINSTALL_KEY}" "PresetSkipped"
+  StrCpy $ShowPresetPage "0"
+  StrCpy $PresetMode "merge"
+
+  ; Only a preset that has actually been loaded (marker written by the app on
+  ; first launch) or an explicit opt-out suppresses the choice. Version and
+  ; installation history are irrelevant.
+  IfFileExists "${APPDATA_DIR}\${APP_ID}\${PRESET_APPLIED_FILE}" preset_init_done
+  StrCmp $PresetSkipped "1" preset_init_done
+
+  StrCpy $ShowPresetPage "1"
+  IfFileExists "${APPDATA_DIR}\${APP_ID}\config.json" 0 preset_mode_fresh
+  StrCpy $PresetMode "merge"
+  Goto preset_init_done
+  preset_mode_fresh:
+  StrCpy $PresetMode "fresh"
+
+  preset_init_done:
+FunctionEnd
+
+Function PresetFinishShow
+  StrCmp $ShowPresetPage "1" 0 preset_finish_show_done
+  ; Same column and width as MUI2's own controls (right of the 109u bitmap).
+  ; The two options are mutually exclusive (radio buttons).
+  ${NSD_CreateFirstRadioButton} 120u 150u 195u 16u "添加或合并预设规则"
+  Pop $PresetApplyRadio
+  ${NSD_Check} $PresetApplyRadio
+  ${NSD_CreateAdditionalRadioButton} 120u 168u 195u 16u "不再提示"
+  Pop $PresetSkipRadio
+  preset_finish_show_done:
+FunctionEnd
+
+Function WritePresetDecision
+  ; $PresetChoice = "1" apply the preset, "0" skip and never ask again;
+  ; $PresetMode = fresh|merge (only used when applying).
+  ${If} $PresetChoice == "1"
+    CreateDirectory "${APPDATA_DIR}\${APP_ID}"
+    CopyFiles /SILENT "$INSTDIR\${PRESET_FILE}" "${APPDATA_DIR}\${APP_ID}\${PRESET_FILE}"
+    ClearErrors
+    FileOpen $1 "${APPDATA_DIR}\${APP_ID}\${PRESET_REQUEST_FILE}" w
+    IfErrors preset_write_failed
+    FileWrite $1 '{"version":"${APP_VERSION}","mode":"$PresetMode"}'
+    FileClose $1
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "PresetSkipped" "0"
+  ${Else}
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "PresetSkipped" "1"
+  ${EndIf}
+  Return
+  preset_write_failed:
+    DetailPrint "无法写入预设请求，跳过预设应用。"
+FunctionEnd
+
+Function PresetFinishLeave
+  StrCmp $ShowPresetPage "1" 0 preset_leave_done
+  ; Silent /PRESET= arguments already populated the choice.
+  StrCmp $PresetChoice "" 0 preset_leave_use_arg
+  ${NSD_GetState} $PresetApplyRadio $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $PresetChoice "1"
+  ${Else}
+    StrCpy $PresetChoice "0"
+  ${EndIf}
+  preset_leave_use_arg:
+  Call WritePresetDecision
+  preset_leave_done:
+FunctionEnd
+
+Function un.onInit
+  ; Default to keeping user data. Silent uninstalls can opt in with
+  ; `/DELETE_DATA=1`; the uninstall page lets interactive users choose.
+  StrCpy $DeleteDataChoice "0"
+  ${GetParameters} $R0
+  ${GetOptions} $R0 "/DELETE_DATA=" $R1
+  IfErrors un_init_done
+  StrCmp $R1 "1" un_init_delete un_init_done
+  un_init_delete:
+    StrCpy $DeleteDataChoice "1"
+  un_init_done:
+FunctionEnd
+
+Function un.DeleteDataPageShow
+  !insertmacro MUI_HEADER_TEXT "用户配置与数据" "选择卸载时是否删除 RustyText 的用户配置与数据。"
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateLabel} 0 0 100% 26u "卸载会删除程序文件与快捷方式。用户配置与数据默认保留，重新安装 RustyText 后可继续使用。"
+  Pop $0
+  ${NSD_CreateCheckbox} 0 32u 100% 16u "同时删除用户配置与数据（不可恢复）"
+  Pop $DeleteDataCheckbox
+  ${If} $DeleteDataChoice == "1"
+    ${NSD_Check} $DeleteDataCheckbox
+  ${EndIf}
+  ${NSD_CreateLabel} 0 56u 100% 44u "包括设置、提示词、脚本、规则、搜索历史、日志及 API 凭据。$\r$\n位置：%APPDATA%\${APP_ID}"
+  Pop $0
+  nsDialogs::Show
+FunctionEnd
+
+Function un.DeleteDataPageLeave
+  ${NSD_GetState} $DeleteDataCheckbox $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $DeleteDataChoice "1"
+  ${Else}
+    StrCpy $DeleteDataChoice "0"
+  ${EndIf}
 FunctionEnd
 
 Section "Uninstall"
@@ -277,6 +437,7 @@ Section "Uninstall"
   !insertmacro RemoveEditorJump uninstall_editor_failed
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\${APP_ICON}"
+  Delete "$INSTDIR\${PRESET_FILE}"
   Delete "$INSTDIR\uninstall.exe"
   Delete "${PROGRAMS_DIR}\${START_FOLDER}\${APP_NAME}.lnk"
   Delete "${PROGRAMS_DIR}\${START_FOLDER}\Uninstall ${APP_NAME}.lnk"
@@ -287,16 +448,13 @@ Section "Uninstall"
   DeleteRegValue HKCU "${RUN_KEY}" "${APP_NAME}"
   DeleteRegKey HKCU "${CLASS_KEY}"
 
-  ; Configuration is kept by default. `/DELETE_DATA=1` removes only this
-  ; product's APPDATA folder; never the original / Lite / shared folders.
-  ${GetParameters} $R0
-  ${GetOptions} $R0 "/DELETE_DATA=" $R1
-  IfErrors keep_data
-  StrCmp $R1 "1" delete_data keep_data
-  delete_data:
-    ReadEnvStr $0 "APPDATA"
-    StrCmp $0 "" keep_data
-    RMDir /r "$0\${APP_ID}"
+  ; Configuration is kept unless the user checks the option on the uninstall
+  ; page (or passes `/DELETE_DATA=1`). Only this product's APPDATA folder is
+  ; removed; never the original / Lite / shared folders.
+  ${If} $DeleteDataChoice == "1"
+    StrCmp "${APPDATA_DIR}" "" keep_data
+    RMDir /r "${APPDATA_DIR}\${APP_ID}"
+  ${EndIf}
   keep_data:
 
   RMDir "$INSTDIR"
