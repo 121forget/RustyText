@@ -29,6 +29,12 @@ RustyText is a native Windows text-selection toolbar rewritten and extended from
 
 ## Recent Updates
 
+### v0.5.3
+
+- **Nested scrolling fixed**: fixed the settings page scrolling together with the "custom list" and the web-search browser dropdown. A visible-scroll-position wheel arbiter now lets the inner container claim the wheel while it can still move, then chains to the outer settings page at the edge—no simultaneous scrolling and no getting stuck at the boundary.
+- **`rustytext://` deep links**: added `rustytext://open` to open settings and `rustytext://install?url=...` to download an action package from an action library. Downloads only open the settings import preview; configuration changes require explicit user confirmation. Only HTTPS download URLs are accepted (HTTP is allowed for loopback addresses).
+- **Release workflow**: added the `Sync version tag` GitHub Actions workflow to create a matching version tag when `Cargo.toml` changes on `main`.
+
 ### v0.5.2
 
 - **Long-press trigger**: fixed long-press not firing. It no longer goes through selection capture and instead opens a paste-only toolbar at the pointer; added a "Silent paste on long press" toggle that sends Ctrl+V immediately without showing the toolbar.
@@ -99,7 +105,7 @@ Ask questions about selected text, paragraphs, or code. The result window stream
 
 ## Installation
 
-Download the latest `RustyText-0.5.2-setup.exe` from [Releases](https://github.com/121forget/RustyText/releases) and run the installer. You can launch RustyText directly from the final installer page.
+Download the latest `RustyText-0.5.3-setup.exe` from [Releases](https://github.com/121forget/RustyText/releases) and run the installer. You can launch RustyText directly from the final installer page.
 
 ## Relationship with TextGO
 
@@ -120,6 +126,8 @@ cargo build --release
 ```
 
 If NSIS is installed in a custom directory, pass `-MakensisPath` to point to `makensis.exe`. Build outputs go to `target/`. The repository does not include build artifacts, installers, user data, TextGO data, credentials, or key files.
+
+Release: when a push to `main` changes `[workspace.package] version` in `Cargo.toml`, the `Sync version tag` GitHub Actions workflow automatically creates the matching `vX.Y.Z` tag (existing tags are never moved), keeping Release tags in sync with the version.
 
 ## License
 
