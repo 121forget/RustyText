@@ -17,6 +17,8 @@
 
 <p align="center"><a href="README.md">简体中文</a> | <b>English</b></p>
 
+<p align="center"><a href="https://rustytext.pages.dev/">Website &amp; Action Library</a></p>
+
 RustyText is a native Windows text-selection toolbar rewritten and extended from **TextGO**. Select some text to translate it, search the web, transform text, or run custom actions.
 
 ## Highlights
