@@ -1,0 +1,71 @@
+name: Sync version tag
+
+# 当 main 上的 Cargo.toml 版本号变化时，自动创建同版本标签（vX.Y.Z），
+# 让 Release 标签与 [workspace.package] version 保持一致。
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - .github/workflows/sync-version-tag.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-version-tag
+  cancel-in-progress: false
+
+jobs:
+  sync-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read workspace version
+        id: version
+        run: |
+          set -euo pipefail
+          version=$(awk '
+            /^\[workspace\.package\]/ { in_section=1; next }
+            /^\[/ { in_section=0 }
+            in_section && /^version[[:space:]]*=/ {
+              gsub(/["\r]/, "", $0)
+              sub(/^[^=]*=[[:space:]]*/, "", $0)
+              gsub(/[[:space:]]+$/, "", $0)
+              print
+              exit
+            }
+          ' Cargo.toml)
+          if [ -z "$version" ]; then
+            echo "::error::Could not read version from [workspace.package] in Cargo.toml"
+            exit 1
+          fi
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "Workspace version: $version"
+
+      - name: Ensure tag exists
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+          head_sha=$(git rev-parse HEAD)
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            tag_sha=$(git rev-list -n 1 "refs/tags/$TAG")
+            if [ "$tag_sha" != "$head_sha" ]; then
+              echo "::notice::Tag $TAG already exists at $tag_sha (not moved; HEAD is $head_sha)."
+            else
+              echo "Tag $TAG already exists at HEAD; nothing to do."
+            fi
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Release $TAG"
+          git push origin "refs/tags/$TAG"
+          echo "Created and pushed tag $TAG at $head_sha."
