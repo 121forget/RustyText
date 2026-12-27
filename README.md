@@ -17,6 +17,8 @@
 
 <p align="center"><b>简体中文</b> | <a href="README.en.md">English</a></p>
 
+<p align="center"><a href="https://rustytext.pages.dev/">官网与动作库</a></p>
+
 RustyText 是在 **TextGO** 基础上重写和扩展的 Windows 原生划词工具栏。划选文字后，可以快速翻译、搜索、转换文本或执行自定义动作。
 
 ## 亮点
