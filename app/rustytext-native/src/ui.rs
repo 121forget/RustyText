@@ -36,7 +36,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use self::icons::AppIcon;
 use self::palette::Palette;
-use self::updates::{UpdateCheck, RELEASES_URL, REPOSITORY_URL};
+use self::updates::{UpdateCheck, RELEASES_URL, REPOSITORY_URL, WEBSITE_URL};
 
 use rustytext_core::ai::{is_builtin_service, resolve_provider, ProviderError, BUILTIN_SERVICES};
 use rustytext_core::config::{export_config_json, validate_config, ValidationIssue};
@@ -196,6 +196,7 @@ struct SettingsView {
     banner: Option<Banner>,
     export_include_secrets: bool,
     import_preview: Option<ImportPreview>,
+    deeplink_import_id: u64,
     service_catalogs: HashMap<String, ModelCatalog>,
     expanded_builtin_services: HashSet<&'static str>,
     expanded_service_options: HashSet<String>,
@@ -204,8 +205,13 @@ struct SettingsView {
     /// Selected row indices per custom definition list, used by export-selected.
     custom_selected: HashMap<Tab, HashSet<usize>>,
     custom_list_scroll: ScrollHandle,
+    custom_list_claim: ClaimState,
     /// Open browser dropdown for one web search item (`searcher` tab index).
     searcher_browser_picker: Option<usize>,
+    /// Only one browser dropdown is open at a time, so a single handle/claim
+    /// pair is enough for its nested scroll area.
+    browser_picker_scroll: ScrollHandle,
+    browser_picker_claim: ClaimState,
     prompt_picker: Option<PromptPicker>,
     prompt_model_filter: Entity<InputState>,
     prompt_model_page: usize,
@@ -294,6 +300,66 @@ fn prompt_model_page<'a>(
     let start = page * PROMPT_MODEL_PAGE_SIZE;
     let end = (start + PROMPT_MODEL_PAGE_SIZE).min(filtered.len());
     (page, pages, filtered[start..end].to_vec())
+}
+
+/// Visible scroll position of a nested container, kept in view state across
+/// frames so `claim_wheel` can tell whether the inner container consumed a wheel
+/// event. Elements are rebuilt every render and cannot hold this themselves.
+#[derive(Clone, Default)]
+struct ClaimState(std::rc::Rc<std::cell::Cell<Point<Pixels>>>);
+
+impl ClaimState {
+    fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Clamp to the visible `[−max, 0]` range. GPUI's scroll listener adds the raw
+/// delta and defers clamping to the next paint, so a container parked at its
+/// boundary keeps accumulating invisible offset. Comparing raw offsets would
+/// make it look like the inner container is still scrolling and the wheel would
+/// never reach the ancestor.
+fn clamp_travel(value: Pixels, max: Pixels) -> Pixels {
+    value.clamp(-max.max(px(0.0)), px(0.0))
+}
+
+fn visible_travel(handle: &ScrollHandle) -> Point<Pixels> {
+    let (offset, max) = (handle.offset(), handle.max_offset());
+    point(
+        clamp_travel(offset.x, max.x),
+        clamp_travel(offset.y, max.y),
+    )
+}
+
+/// Chain scrolling for a nested `overflow_y_scroll` container: keep the wheel
+/// while the container can still move, then hand it to the ancestor at the edge.
+///
+/// GPUI dispatches a wheel to every hit scrollable ancestor in the same frame
+/// (no "inner first" handoff). The container's built-in scroll listener runs
+/// before this one because the bubble phase is reverse registration order, so a
+/// change in `visible_travel` means the inner container consumed the event and
+/// we stop propagation; otherwise the ancestor is allowed to scroll.
+fn claim_wheel<E: gpui_kit::InteractiveElement>(
+    el: E,
+    handle: &ScrollHandle,
+    state: &ClaimState,
+) -> E {
+    let (handle, state) = (handle.clone(), state.0.clone());
+    state.set(visible_travel(&handle));
+    el.on_scroll(move |_, _, cx| {
+        let now = visible_travel(&handle);
+        let moved = now != state.get();
+        // Tighten invisible overscroll back into the visible range so a reverse
+        // wheel moves the inner container immediately instead of scrolling the
+        // ancestor first.
+        if handle.offset() != now {
+            handle.set_offset(now);
+        }
+        if moved {
+            state.set(now);
+            cx.stop_propagation();
+        }
+    })
 }
 
 type MoveCustomItem = fn(&mut ConfigFile, usize, isize);
@@ -604,6 +670,7 @@ impl SettingsView {
             banner: None,
             export_include_secrets: false,
             import_preview: None,
+            deeplink_import_id: 0,
             service_catalogs: HashMap::new(),
             expanded_builtin_services: HashSet::new(),
             expanded_service_options: HashSet::new(),
@@ -611,7 +678,10 @@ impl SettingsView {
             custom_editor: None,
             custom_selected: HashMap::new(),
             custom_list_scroll: ScrollHandle::new(),
+            custom_list_claim: ClaimState::new(),
             searcher_browser_picker: None,
+            browser_picker_scroll: ScrollHandle::new(),
+            browser_picker_claim: ClaimState::new(),
             prompt_picker: None,
             prompt_model_filter: cx
                 .new(|cx| InputState::new(window, cx).placeholder("搜索模型 ID")),
@@ -658,6 +728,9 @@ impl SettingsView {
         })
         .detach();
         view.build_inputs(window, cx);
+        if let Some(url) = crate::with_state(|state| state.pending_install_url.take()) {
+            view.start_deeplink_import(url, cx);
+        }
         view
     }
 
@@ -873,6 +946,10 @@ impl SettingsView {
                         this.on_field_change(&key, value, cx);
                     } else if matches!(event, InputEvent::Focus) {
                         if let Some(index) = browser_index {
+                            if this.searcher_browser_picker != Some(index) {
+                                this.browser_picker_scroll = ScrollHandle::new();
+                                this.browser_picker_claim = ClaimState::new();
+                            }
                             this.searcher_browser_picker = Some(index);
                             cx.notify();
                         }
@@ -2165,6 +2242,115 @@ impl SettingsView {
                 cx.notify();
             }
         }
+    }
+
+    fn start_deeplink_import(&mut self, url: String, cx: &mut Context<Self>) {
+        self.deeplink_import_id = self.deeplink_import_id.wrapping_add(1);
+        let request_id = self.deeplink_import_id;
+        self.tab = Tab::General;
+        self.import_preview = None;
+        self.banner = Some(Banner::ok("正在从动作库下载动作配置，请稍候…"));
+        cx.notify();
+
+        let fetch_url = url.clone();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        if std::thread::Builder::new()
+            .name("rustytext-deeplink-import".into())
+            .spawn(move || {
+                let _ = send.send(crate::deeplink::fetch_package_text(&fetch_url));
+            })
+            .is_err()
+        {
+            self.banner = Some(Banner::err("无法启动下载任务，请改用「预览下载」手动导入。"));
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |view, cx| {
+            let outcome = receive
+                .await
+                .unwrap_or_else(|_| Err("下载任务已中止，请重试。".into()));
+            let _ = view.update(cx, |this, cx| {
+                if this.deeplink_import_id != request_id {
+                    return;
+                }
+                this.apply_deeplink_download(&url, outcome, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn apply_deeplink_download(
+        &mut self,
+        url: &str,
+        outcome: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab = Tab::General;
+        let text = match outcome {
+            Ok(text) => text,
+            Err(err) => {
+                self.import_preview = None;
+                self.banner = Some(Banner::err(format!(
+                    "从链接下载动作配置失败：{err}。可改用动作库「预览下载」下载 JSON 后手动导入。"
+                )));
+                cx.notify();
+                return;
+            }
+        };
+        let mut report = match import_detailed(&text) {
+            Ok(report) => report,
+            Err(err) => {
+                self.import_preview = None;
+                self.banner = Some(Banner::err(format!(
+                    "动作包 JSON 无法解析：{err}。配置未改动。"
+                )));
+                cx.notify();
+                return;
+            }
+        };
+        if !report.applicable {
+            self.import_preview = Some(ImportPreview {
+                path: url.to_string(),
+                report,
+            });
+            self.banner = Some(Banner::err(
+                "动作包存在阻塞问题，未合并；详情见下方「导入配置」报告，配置未改动。",
+            ));
+            cx.notify();
+            return;
+        }
+
+        let merged = crate::preset::merge_preset(&self.saved, &report.config);
+        let added = merged.scripts.len().saturating_sub(self.saved.scripts.len())
+            + merged
+                .searchers
+                .len()
+                .saturating_sub(self.saved.searchers.len())
+            + merged.prompts.len().saturating_sub(self.saved.prompts.len())
+            + merged.regexps.len().saturating_sub(self.saved.regexps.len())
+            + merged
+                .predicates
+                .len()
+                .saturating_sub(self.saved.predicates.len())
+            + merged.models.len().saturating_sub(self.saved.models.len());
+        if added == 0 {
+            self.import_preview = None;
+            self.banner = Some(Banner::ok(
+                "动作包中的条目均已存在于当前配置，无需重复导入（同名同 ID 条目已自动跳过）。",
+            ));
+            cx.notify();
+            return;
+        }
+
+        report.config = merged;
+        self.import_preview = Some(ImportPreview {
+            path: url.to_string(),
+            report,
+        });
+        self.banner = Some(Banner::ok(format!(
+            "已下载动作包（新增 {added} 个条目，同名 ID 已跳过，不改动你的触发与界面设置）。请向下滚动到「导入配置」核对报告后点击「应用到当前配置并保存」。"
+        )));
+        cx.notify();
     }
 
     // -- tab renderers -------------------------------------------------------
@@ -5425,14 +5611,18 @@ impl SettingsView {
                             })),
                     ),
             );
-        let mut list = div()
-            .id(format!("custom-list-{}", tab.code()))
-            .max_h(px(156.0))
-            .overflow_y_scroll()
-            .track_scroll(&self.custom_list_scroll)
-            .flex()
-            .flex_col()
-            .gap_1();
+        let mut list = claim_wheel(
+            div()
+                .id(format!("custom-list-{}", tab.code()))
+                .max_h(px(156.0))
+                .overflow_y_scroll()
+                .track_scroll(&self.custom_list_scroll)
+                .flex()
+                .flex_col()
+                .gap_1(),
+            &self.custom_list_scroll,
+            &self.custom_list_claim,
+        );
         if ids.is_empty() {
             list = list.child(
                 div()
@@ -5629,6 +5819,7 @@ impl SettingsView {
     fn show_tab(&mut self, tab: Tab) {
         if self.tab != tab {
             self.custom_list_scroll = ScrollHandle::new();
+            self.custom_list_claim = ClaimState::new();
         }
         self.tab = tab;
         self.capture = None;
@@ -5815,8 +6006,12 @@ impl SettingsView {
                     .items_center()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.searcher_browser_picker =
-                            (this.searcher_browser_picker != Some(index)).then_some(index);
+                        let opening = this.searcher_browser_picker != Some(index);
+                        this.searcher_browser_picker = opening.then_some(index);
+                        if opening {
+                            this.browser_picker_scroll = ScrollHandle::new();
+                            this.browser_picker_claim = ClaimState::new();
+                        }
                         cx.notify();
                     }))
                     .child(AppIcon::ChevronDown.svg(12.0, rgb(palette.muted))),
@@ -5901,12 +6096,13 @@ impl SettingsView {
             .w_full()
             .flex()
             .justify_end()
-            .child(
+            .child(claim_wheel(
                 div()
                     .id(format!("searcher-browser-options-{index}"))
                     .w(px(232.0))
                     .max_h(px(240.0))
                     .overflow_y_scroll()
+                    .track_scroll(&self.browser_picker_scroll)
                     .p_1()
                     .rounded_md()
                     .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
@@ -5917,7 +6113,9 @@ impl SettingsView {
                         Some(rgb(palette.border).into()),
                     ))
                     .child(list),
-            )
+                &self.browser_picker_scroll,
+                &self.browser_picker_claim,
+            ))
             .into_any_element()
     }
 
@@ -7280,6 +7478,43 @@ impl SettingsView {
                                     cx.notify();
                                 }
                             })),
+                    )
+                    .child(settings_divider(palette))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                button_with_icon(
+                                    palette,
+                                    "about-open-website",
+                                    AppIcon::Globe,
+                                    "网站与动作库",
+                                    false,
+                                )
+                                .when(WEBSITE_URL.trim().is_empty(), |btn| {
+                                    btn.opacity(0.5).cursor_default()
+                                })
+                                .when(!WEBSITE_URL.trim().is_empty(), |btn| {
+                                    btn.on_click(cx.listener(|this, _, _, cx| {
+                                        if !crate::platform::open_target(WEBSITE_URL) {
+                                            this.banner =
+                                                Some(Banner::err("无法打开网站链接。"));
+                                            cx.notify();
+                                        }
+                                    }))
+                                }),
+                            )
+                            .when(WEBSITE_URL.trim().is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(palette.muted))
+                                        .child("即将上线（网站发布后开放跳转）"),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -7389,7 +7624,7 @@ impl SettingsView {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("文件：{}", preview.path)),
+                            .child(format!("来源：{}", preview.path)),
                     )
                     .child(div().text_sm().text_color(rgb(palette.text_soft)).child(
                         match &preview.report.source_meta {
@@ -8375,6 +8610,8 @@ pub fn run_settings(init: SettingsInit) -> i32 {
     let (sender, mut theme_changes) =
         tokio::sync::watch::channel(init.config.settings.appearance_mode);
     crate::with_state(|state| state.settings_theme = Some(sender));
+    let (deeplink_tx, mut deeplink_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    crate::with_state(|state| state.settings_deeplink_tx = Some(deeplink_tx));
     let result = Arc::new(AtomicI32::new(0));
     let result_for_app = Arc::clone(&result);
     settings_application().run(move |cx| {
@@ -8393,6 +8630,23 @@ pub fn run_settings(init: SettingsInit) -> i32 {
         cx.spawn(async move |cx| match opened.await {
             Ok((handle, view)) => {
                 println!("settings_window=ok");
+                let handle_dl = handle;
+                let view_dl = view.clone();
+                cx.spawn(async move |cx| {
+                    while let Some(url) = deeplink_rx.recv().await {
+                        if handle_dl
+                            .update(cx, |_, _window, cx| {
+                                view_dl.update(cx, |view, cx| {
+                                    view.start_deeplink_import(url, cx);
+                                });
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
                 if let Some(ms) = auto_close_ms {
                     cx.background_executor()
                         .timer(Duration::from_millis(ms as u64))
@@ -8428,6 +8682,7 @@ pub fn run_settings(init: SettingsInit) -> i32 {
         .detach();
         println!("ui_runtime=gpui-kit");
     });
+    crate::with_state(|state| state.settings_deeplink_tx = None);
     result.load(Ordering::SeqCst)
 }
 
@@ -8610,6 +8865,313 @@ mod prompt_editor_tests {
         assert!(SettingsView::browser_choices("msedge").is_empty());
         assert!(SettingsView::browser_choices("quark").is_empty());
         assert!(SettingsView::browser_choices("unknown").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod scroll_arbitration_tests {
+    use super::{
+        clamp_travel, visible_travel, window_options, ClaimState, SettingsInit, SettingsView, Tab,
+    };
+    use gpui_kit::{
+        point, px, AppContext, InputEvent, MouseMoveEvent, ScrollDelta, ScrollEvent, ScrollHandle,
+    };
+    use rustytext_core::model::{ConfigFile, Prompt, Searcher};
+
+    #[test]
+    fn clamp_travel_keeps_scroll_offset_in_visible_range() {
+        assert_eq!(clamp_travel(px(10.0), px(100.0)), px(0.0));
+        assert_eq!(clamp_travel(px(-40.0), px(100.0)), px(-40.0));
+        assert_eq!(clamp_travel(px(-180.0), px(100.0)), px(-100.0));
+        assert_eq!(clamp_travel(px(-40.0), px(0.0)), px(0.0));
+    }
+
+    #[test]
+    fn visible_travel_ignores_hidden_offset_when_content_does_not_overflow() {
+        let handle = ScrollHandle::new();
+        assert_eq!(visible_travel(&handle), point(px(0.0), px(0.0)));
+        handle.set_offset(point(px(0.0), px(-240.0)));
+        assert_eq!(visible_travel(&handle), point(px(0.0), px(0.0)));
+        assert_eq!(ClaimState::new().0.get(), point(px(0.0), px(0.0)));
+    }
+
+    #[test]
+    #[ignore = "opens the native settings window; run explicitly on an interactive desktop"]
+    fn custom_list_wheel_claims_until_boundary_then_scrolls_settings() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let passed = Rc::new(Cell::new(false));
+        let pass_flag = passed.clone();
+        gpui_kit::application().run(move |cx| {
+            gpui_kit::init(cx);
+            let outer = ScrollHandle::new();
+            let options = window_options(cx);
+            let opened = gpui_kit::open_window(options, cx, {
+                let outer = outer.clone();
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let mut config = ConfigFile::default();
+                        for n in 0..12 {
+                            config.prompts.push(Prompt {
+                                id: format!("Prompt-{n:02}"),
+                                ..Default::default()
+                            });
+                        }
+                        let mut view = SettingsView::new(
+                            SettingsInit {
+                                config,
+                                open_extensions: false,
+                                config_path: "(in-memory test)".into(),
+                                version: "test",
+                                auto_close_ms: None,
+                                history: None,
+                            },
+                            window,
+                            cx,
+                        );
+                        view.tab = Tab::Prompts;
+                        view.custom_editor = Some((Tab::Prompts, 0));
+                        view.prompt_scroll_probe = Some(outer);
+                        view
+                    })
+                }
+            });
+            cx.spawn(async move |cx| {
+                match opened.await {
+                    Ok((handle, view)) => {
+                        let result = handle
+                            .update(cx, |_, window, cx| {
+                                window.draw(cx).clear(cx);
+                                let inner = view.read(cx).custom_list_scroll.clone();
+                                let position = inner.bounds().center();
+                                let inner_before = inner.offset().y;
+                                let outer_before = outer.offset().y;
+
+                                window.dispatch_event(
+                                    MouseMoveEvent {
+                                        position,
+                                        ..Default::default()
+                                    }
+                                    .to_platform_input(),
+                                    cx,
+                                );
+                                window.dispatch_event(
+                                    ScrollEvent {
+                                        position,
+                                        delta: ScrollDelta::Lines(point(0.0, -3.0)),
+                                        ..Default::default()
+                                    }
+                                    .to_platform_input(),
+                                    cx,
+                                );
+                                window.draw(cx).clear(cx);
+                                let inner_after = inner.offset().y;
+                                let outer_after = outer.offset().y;
+
+                                // Park the inner container at its bottom edge,
+                                // then scroll again: the wheel must chain to
+                                // the settings page instead of getting stuck.
+                                let max = inner.max_offset().y;
+                                inner.set_offset(point(px(0.0), -max));
+                                window.draw(cx).clear(cx);
+                                let outer_before_edge = outer.offset().y;
+                                window.dispatch_event(
+                                    MouseMoveEvent {
+                                        position,
+                                        ..Default::default()
+                                    }
+                                    .to_platform_input(),
+                                    cx,
+                                );
+                                window.dispatch_event(
+                                    ScrollEvent {
+                                        position,
+                                        delta: ScrollDelta::Lines(point(0.0, -3.0)),
+                                        ..Default::default()
+                                    }
+                                    .to_platform_input(),
+                                    cx,
+                                );
+                                window.draw(cx).clear(cx);
+                                let outer_after_edge = outer.offset().y;
+                                window.remove_window();
+                                cx.quit();
+                                (
+                                    inner_before,
+                                    inner_after,
+                                    outer_before,
+                                    outer_after,
+                                    outer_before_edge,
+                                    outer_after_edge,
+                                )
+                            })
+                            .unwrap();
+                        println!("custom_list_wheel: {result:?}");
+                        let (
+                            inner_before,
+                            inner_after,
+                            outer_before,
+                            outer_after,
+                            outer_before_edge,
+                            outer_after_edge,
+                        ) = result;
+                        pass_flag.set(
+                            inner_after < inner_before
+                                && outer_after == outer_before
+                                && outer_after_edge < outer_before_edge,
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("settings window failed: {err}");
+                        cx.update(|cx| cx.quit());
+                    }
+                }
+            })
+            .detach();
+        });
+        assert!(
+            passed.get(),
+            "inner list must claim the wheel until its edge, then chain to the settings page"
+        );
+    }
+
+    #[test]
+    #[ignore = "opens the native settings window; run explicitly on an interactive desktop"]
+    fn browser_picker_wheel_claims_until_boundary_then_scrolls_settings() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let passed = Rc::new(Cell::new(false));
+        let pass_flag = passed.clone();
+        gpui_kit::application().run(move |cx| {
+            gpui_kit::init(cx);
+            let outer = ScrollHandle::new();
+            let options = window_options(cx);
+            let opened = gpui_kit::open_window(options, cx, {
+                let outer = outer.clone();
+                move |window, cx| {
+                    cx.new(|cx| {
+                        let mut config = ConfigFile::default();
+                        config.searchers.push(Searcher {
+                            id: "test-search".into(),
+                            url: "https://example.com/?q={{selection}}".into(),
+                            ..Default::default()
+                        });
+                        let mut view = SettingsView::new(
+                            SettingsInit {
+                                config,
+                                open_extensions: false,
+                                config_path: "(in-memory test)".into(),
+                                version: "test",
+                                auto_close_ms: None,
+                                history: None,
+                            },
+                            window,
+                            cx,
+                        );
+                        view.tab = Tab::Searchers;
+                        view.custom_editor = Some((Tab::Searchers, 0));
+                        view.searcher_browser_picker = Some(0);
+                        view.prompt_scroll_probe = Some(outer);
+                        view
+                    })
+                }
+            });
+            cx.spawn(async move |cx| {
+                match opened.await {
+                    Ok((handle, view)) => {
+                        let result = handle
+                            .update(cx, |_, window, cx| {
+                                window.draw(cx).clear(cx);
+                                let inner = view.read(cx).browser_picker_scroll.clone();
+                                let position = inner.bounds().center();
+                                let inner_before = inner.offset().y;
+                                let outer_before = outer.offset().y;
+
+                                window.dispatch_event(
+                                    MouseMoveEvent {
+                                        position,
+                                        ..Default::default()
+                                    }
+                                    .to_platform_input(),
+                                    cx,
+                                );
+                                window.dispatch_event(
+                                    ScrollEvent {
+                                        position,
+                                        delta: ScrollDelta::Lines(point(0.0, -3.0)),
+                                        ..Default::default()
+                                    }
+                                    .to_platform_input(),
+                                    cx,
+                                );
+                                window.draw(cx).clear(cx);
+                                let inner_after = inner.offset().y;
+                                let outer_after = outer.offset().y;
+
+                                let max = inner.max_offset().y;
+                                inner.set_offset(point(px(0.0), -max));
+                                window.draw(cx).clear(cx);
+                                let outer_before_edge = outer.offset().y;
+                                window.dispatch_event(
+                                    MouseMoveEvent {
+                                        position,
+                                        ..Default::default()
+                                    }
+                                    .to_platform_input(),
+                                    cx,
+                                );
+                                window.dispatch_event(
+                                    ScrollEvent {
+                                        position,
+                                        delta: ScrollDelta::Lines(point(0.0, -3.0)),
+                                        ..Default::default()
+                                    }
+                                    .to_platform_input(),
+                                    cx,
+                                );
+                                window.draw(cx).clear(cx);
+                                let outer_after_edge = outer.offset().y;
+                                window.remove_window();
+                                cx.quit();
+                                (
+                                    inner_before,
+                                    inner_after,
+                                    outer_before,
+                                    outer_after,
+                                    outer_before_edge,
+                                    outer_after_edge,
+                                )
+                            })
+                            .unwrap();
+                        println!("browser_picker_wheel: {result:?}");
+                        let (
+                            inner_before,
+                            inner_after,
+                            outer_before,
+                            outer_after,
+                            outer_before_edge,
+                            outer_after_edge,
+                        ) = result;
+                        pass_flag.set(
+                            inner_after < inner_before
+                                && outer_after == outer_before
+                                && outer_after_edge < outer_before_edge,
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("settings window failed: {err}");
+                        cx.update(|cx| cx.quit());
+                    }
+                }
+            })
+            .detach();
+        });
+        assert!(
+            passed.get(),
+            "browser picker must claim the wheel until its edge, then chain to the settings page"
+        );
     }
 }
 

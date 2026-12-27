@@ -8,6 +8,7 @@ mod autostart;
 mod config_cell;
 mod config_dialog;
 mod credential_store;
+mod deeplink;
 mod editor_jump;
 mod history;
 mod hooks;
@@ -51,6 +52,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
 };
+use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
@@ -62,8 +64,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
     DispatchMessageW, FindWindowW, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId,
     IsIconic, LoadCursorW, LoadIconW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, IDC_ARROW,
+    RegisterClassW, SendMessageTimeoutW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage,
+    IDC_ARROW,
     IDI_APPLICATION, IMAGE_ICON, LR_LOADFROMFILE, MB_ICONERROR, MB_OK, MSGF_MENU,
+    SMTO_ABORTIFHUNG, WM_COPYDATA,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SW_RESTORE, SW_SHOWNORMAL,
     WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DRAWITEM, WM_ENTERIDLE, WM_LBUTTONUP,
     WM_MEASUREITEM, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER,
@@ -90,6 +94,8 @@ const WM_TOOLBAR_EVENT: u32 = WM_APP + 2;
 /// Wake-up only: AI session state is pulled from the process-owned engine.
 const WM_AI_EVENT: u32 = WM_APP + 3;
 const WM_OPEN_SETTINGS: u32 = WM_APP + 4;
+const COPYDATA_DEEPLINK: usize = 0x5254_0001;
+const MAX_DEEPLINK_IPC_BYTES: usize = 8192;
 
 const CMD_OPEN_SETTINGS: u32 = 1001;
 const CMD_TOGGLE_ENABLED: u32 = 1002;
@@ -234,6 +240,8 @@ struct AppState {
     settings_open: bool,
     settings_hwnd: isize,
     settings_theme: Option<tokio::sync::watch::Sender<AppearanceMode>>,
+    pending_install_url: Option<String>,
+    settings_deeplink_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     settings_auto_close_ms: Option<u32>,
     settings_cycles_remaining: u32,
     exiting: bool,
@@ -277,6 +285,8 @@ fn with_state<R>(f: impl FnOnce(&mut AppState) -> R) -> R {
                 settings_open: false,
                 settings_hwnd: 0,
                 settings_theme: None,
+                pending_install_url: None,
+                settings_deeplink_tx: None,
                 settings_auto_close_ms: None,
                 settings_cycles_remaining: 0,
                 exiting: false,
@@ -671,6 +681,63 @@ fn poll_fullscreen_scene() {
     }
 }
 
+fn handle_deep_link(link: deeplink::DeepLink) {
+    match link {
+        deeplink::DeepLink::OpenSettings => request_open_settings(),
+        deeplink::DeepLink::Install { url } => {
+            append_log(
+                &app_data_dir().join("native.log"),
+                &format!("deep link install url={url}"),
+            );
+            let delivered = with_state(|state| {
+                state
+                    .settings_deeplink_tx
+                    .as_ref()
+                    .is_some_and(|tx| tx.send(url.clone()).is_ok())
+            });
+            if !delivered {
+                with_state(|state| state.pending_install_url = Some(url));
+            }
+            request_open_settings();
+        }
+    }
+}
+
+fn forward_uri_to_running_instance(uri: &str) -> bool {
+    let class = wide(TRAY_CLASS);
+    let title = wide(APP_NAME);
+    let hwnd = unsafe { FindWindowW(class.as_ptr(), title.as_ptr()) };
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut owner = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
+    if owner == 0 {
+        return false;
+    }
+    let mut wide_uri: Vec<u16> = uri.encode_utf16().collect();
+    wide_uri.push(0);
+    let mut cds = COPYDATASTRUCT {
+        dwData: COPYDATA_DEEPLINK,
+        cbData: (wide_uri.len() * std::mem::size_of::<u16>()) as u32,
+        lpData: wide_uri.as_mut_ptr() as *mut core::ffi::c_void,
+    };
+    let mut result: usize = 0;
+    unsafe {
+        AllowSetForegroundWindow(owner);
+        SendMessageTimeoutW(
+            hwnd,
+            WM_COPYDATA,
+            0,
+            &mut cds as *mut COPYDATASTRUCT as LPARAM,
+            SMTO_ABORTIFHUNG,
+            3000,
+            &mut result,
+        );
+    }
+    result != 0
+}
+
 fn request_open_settings() {
     let hwnd = with_state(|state| {
         if state.exiting {
@@ -1060,6 +1127,33 @@ unsafe extern "system" fn wnd_proc(
             request_open_settings();
             0
         }
+        WM_COPYDATA => {
+            let cds_ptr = lparam as *const COPYDATASTRUCT;
+            if cds_ptr.is_null() {
+                return 0;
+            }
+            let cds = unsafe { &*cds_ptr };
+            if cds.dwData != COPYDATA_DEEPLINK || cds.lpData.is_null() {
+                return 0;
+            }
+            let byte_len = cds.cbData as usize;
+            if byte_len < 2 || byte_len > MAX_DEEPLINK_IPC_BYTES || byte_len % 2 != 0 {
+                return 0;
+            }
+            let slice =
+                unsafe { std::slice::from_raw_parts(cds.lpData as *const u16, byte_len / 2) };
+            let text_units = match slice.iter().position(|&c| c == 0) {
+                Some(end) => &slice[..end],
+                None => slice,
+            };
+            if let Ok(text) = String::from_utf16(text_units) {
+                if let Ok(link) = deeplink::parse_url(&text) {
+                    handle_deep_link(link);
+                    return 1;
+                }
+            }
+            0
+        }
         WM_ENTERIDLE if wparam == MSGF_MENU as usize => {
             tray_menu::frame_active_popup(lparam as HWND);
             0
@@ -1427,6 +1521,9 @@ fn run_message_loop() -> i32 {
             });
             with_state(|state| {
                 state.settings_open = false;
+                if state.pending_install_url.is_some() && !state.exiting {
+                    state.open_settings_requested = true;
+                }
                 state.settings_hwnd = 0;
                 state.settings_theme = None;
                 if state.exiting {
@@ -1492,18 +1589,30 @@ impl RunMode {
     }
 }
 
-fn run_background(mode: RunMode) -> i32 {
+fn run_background(mode: RunMode, initial_link: Option<deeplink::DeepLink>) -> i32 {
     let is_smoke = mode.is_smoke();
     let deadline = Instant::now() + Duration::from_secs(3);
     let _mutex = loop {
         match single_instance_mutex() {
             Ok(Some(handle)) => break handle,
-            Ok(None) if matches!(mode, RunMode::OpenSettings) => {
-                if notify_running_instance() {
+            Ok(None) if matches!(mode, RunMode::OpenSettings) || initial_link.is_some() => {
+                let notified = match &initial_link {
+                    Some(link) => forward_uri_to_running_instance(&link.to_uri()),
+                    None => notify_running_instance(),
+                };
+                if notified {
                     return 0;
                 }
                 // The first process may still be loading config before creating its tray window.
                 if Instant::now() >= deadline {
+                    if let Some(link) = &initial_link {
+                        append_log(
+                            &app_data_dir().join("native.log"),
+                            &format!("deep link forward failed link={}", link.to_uri()),
+                        );
+                        notify_running_instance();
+                        return 0;
+                    }
                     eprintln!("running instance has no reachable tray window");
                     return 1;
                 }
@@ -1698,7 +1807,10 @@ fn run_background(mode: RunMode) -> i32 {
     let (exit_after_ms, idle_ms) = match mode {
         RunMode::Background => (None, None),
         RunMode::OpenSettings => {
-            request_open_settings();
+            match initial_link {
+                Some(link) => handle_deep_link(link),
+                None => request_open_settings(),
+            }
             (None, None)
         }
         RunMode::TraySmoke(ms) => (Some(ms), None),
@@ -2279,6 +2391,17 @@ fn main() {
         println!("{}", config_path().display());
         return;
     }
+    let initial_link = match deeplink::from_args(&args) {
+        Some(Ok(link)) => Some(link),
+        Some(Err(err)) => {
+            append_log(
+                &app_data_dir().join("native.log"),
+                &format!("deep link ignored: {err}"),
+            );
+            Some(deeplink::DeepLink::OpenSettings)
+        }
+        None => None,
+    };
     let mode = if let Some(ms) = flag_ms(&args, "--probe-hooks") {
         RunMode::HookProbe(ms)
     } else if let Some(ms) = flag_ms(&args, "--toolbar-smoke-ms") {
@@ -2295,12 +2418,12 @@ fn main() {
         }
     } else if let Some(ms) = flag_ms(&args, "--ui-idle-ms") {
         RunMode::UiIdle(ms)
-    } else if args.is_empty() {
+    } else if args.is_empty() || initial_link.is_some() {
         RunMode::OpenSettings
     } else {
         RunMode::Background
     };
-    let code = run_background(mode);
+    let code = run_background(mode, initial_link);
     std::process::exit(code);
 }
 

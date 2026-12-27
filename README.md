@@ -29,6 +29,12 @@ RustyText 是在 **TextGO** 基础上重写和扩展的 Windows 原生划词工�
 
 ## 近期版本更新
 
+### v0.5.3
+
+- **嵌套滚动修复**：修复设置页中「自定义列表」与「网页搜索浏览器下拉」滚动时外层设置页同时滚动的问题。新增基于可见滚动位置的滚轮边界仲裁：内层可滚动时独占滚轮，滚到顶/底后自动交接给外层设置页，既不会双容器同滚，也不会在边界卡住。
+- **`rustytext://` 协议深链**：支持通过 `rustytext://open` 打开设置页，以及 `rustytext://install?url=...` 从动作库下载动作包；下载后仅进入设置页的导入预览，需用户核对并点击「应用到当前配置并保存」才会生效，不会自动改写配置。仅允许 HTTPS 下载地址（本机回环地址可使用 HTTP）。
+- **发布流程**：新增 `Sync version tag` GitHub Actions 工作流，`main` 分支 `Cargo.toml` 版本号变更时自动创建同版本标签。
+
 ### v0.5.2
 
 - **长按触发**：修复长按触发失效，长按不再走选区捕获，而是在指针位置直接弹出只含「粘贴」按钮的工具栏；新增「静默触发粘贴」开关，开启后长按直接发送 Ctrl+V 粘贴剪贴板内容，不弹出工具栏。
@@ -99,7 +105,7 @@ RustyText 是在 **TextGO** 基础上重写和扩展的 Windows 原生划词工�
 
 ## 安装
 
-从 [Releases](https://github.com/121forget/RustyText/releases) 下载最新的 `RustyText-0.5.2-setup.exe` 运行安装。安装完成后可在最后一步直接启动 RustyText。
+从 [Releases](https://github.com/121forget/RustyText/releases) 下载最新的 `RustyText-0.5.3-setup.exe` 运行安装。安装完成后可在最后一步直接启动 RustyText。
 
 ## 与 TextGO 的关系
 
@@ -120,6 +126,8 @@ cargo build --release
 ```
 
 如 NSIS 安装在自定义目录，可通过 `-MakensisPath` 指定 `makensis.exe`。构建输出位于 `target/`。仓库不会包含构建产物、安装包、用户数据、TextGO 数据、凭据或密钥文件。
+
+发布：推送到 `main` 且 `Cargo.toml` 中 `[workspace.package] version` 变化时，GitHub Actions 的 `Sync version tag` 工作流会自动创建同版本标签 `vX.Y.Z`（已存在时不移动），使 Release 标签与版本号保持同步。
 
 ## 许可
 

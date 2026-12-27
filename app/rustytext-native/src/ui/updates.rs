@@ -5,6 +5,8 @@ use semver::Version;
 use serde::Deserialize;
 
 pub(super) const REPOSITORY_URL: &str = "https://github.com/121forget/RustyText";
+/// 动作库网站地址（关于页跳转链接），留空时关于页按钮禁用。
+pub(super) const WEBSITE_URL: &str = "https://rustytext.pages.dev/";
 pub(super) const RELEASES_URL: &str = "https://github.com/121forget/RustyText/releases/latest";
 const RELEASE_API: &str = "https://api.github.com/repos/121forget/RustyText/releases/latest";
 
