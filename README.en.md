@@ -31,6 +31,14 @@ RustyText is a native Windows text-selection toolbar rewritten and extended from
 
 ## Recent Updates
 
+### v0.5.4
+
+- **Result popup for scripts**: script actions now support "Popup" and "Popup + Copy" output through the shared result window (copy, pin, insert, view source, corner radius/opacity/font size), for both toolbar clicks and quiet keyboard shortcuts. The Text Statistics package now defaults to popup output.
+- **Script default output**: the script editor adds a "Default output" button (Copy / Popup / Popup + Copy / Replace / None). Rules set to "Follow action" use it; an explicit rule output still takes precedence.
+- **Import report accuracy**: aligned import capability checks with the runtime so script popups, default outputs, predicate scripts, and action groups are no longer falsely flagged as unsupported.
+- **About page links**: "GitHub repository" and "Website & Action Library" now appear on one row with matching icon + text link styling.
+- **Script execution reliability**: isolated child interpreters from host-injected startup options, switched to temporary script files, prefer standard system Node.js/Python over IDE-managed runtimes, and show a clear hint when endpoint security blocks an interpreter.
+
 ### v0.5.3
 
 - **Nested scrolling fixed**: fixed the settings page scrolling together with the "custom list" and the web-search browser dropdown. A visible-scroll-position wheel arbiter now lets the inner container claim the wheel while it can still move, then chains to the outer settings page at the edge—no simultaneous scrolling and no getting stuck at the boundary.
@@ -107,7 +115,7 @@ Ask questions about selected text, paragraphs, or code. The result window stream
 
 ## Installation
 
-Download the latest `RustyText-0.5.3-setup.exe` from [Releases](https://github.com/121forget/RustyText/releases) and run the installer. You can launch RustyText directly from the final installer page.
+Download the latest `RustyText-0.5.4-setup.exe` from [Releases](https://github.com/121forget/RustyText/releases) and run the installer. You can launch RustyText directly from the final installer page.
 
 ## Relationship with TextGO
 

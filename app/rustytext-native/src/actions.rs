@@ -58,6 +58,9 @@ pub struct ToolbarRequest {
     pub shortcut: String,
     /// Quiet rules that require confirmation present a result window instead.
     pub pending_prompt: Option<(String, Arc<PendingPrompt>)>,
+    /// Quiet rules with popup output present the generic result window
+    /// instead: (title, result text, original selection).
+    pub result_popup: Option<(String, String, String)>,
     /// Selected text; kept in memory only while the toolbar is visible.
     pub selection: String,
     pub bounds: Option<SelectionBounds>,
@@ -207,17 +210,15 @@ impl ActionError {
         }
     }
 
+    // 维护标记：脚本 Popup 已支持（下方脚本分支返回 popup_text，经 toolbar.rs /
+    // result_popup.rs 的通用结果窗口展示；静默路径经 ToolbarRequest::result_popup）。
+    // 若今后实现了 preview（悬停预览）或改动脚本 Popup 行为，必须同步更新导入报告
+    // crates/rustytext-core/src/import.rs、settings_model.rs 的 ACTION_HINTS 和
+    // ui.rs 的「弹窗设置」提示文案，避免报告/文案与运行时再次脱节。
     fn preview_not_supported() -> Self {
         Self {
             code: "preview_not_supported",
             message: "预览动作暂不支持点击执行",
-        }
-    }
-
-    fn unsupported_output_mode() -> Self {
-        Self {
-            code: "unsupported_output_mode",
-            message: "该动作未配置可执行的输出方式",
         }
     }
 
@@ -243,6 +244,10 @@ impl ActionError {
             ScriptError::Failed => Self {
                 code: "script_failed",
                 message: "脚本执行失败",
+            },
+            ScriptError::BlockedByPolicy => Self {
+                code: "script_blocked",
+                message: "Windows 应用控制策略阻止了脚本解释器启动",
             },
             ScriptError::Timeout => Self {
                 code: "script_timeout",
@@ -582,7 +587,7 @@ pub fn execute_rule_action_with(
             history_entry.result = Some(output.clone());
             record_history(services.history, history_entry);
         }
-        return match decide_output(rule, &output) {
+        return match rustytext_core::executor::decide_script_output(rule, script, &output) {
             OutputDecision::Copy { text } => {
                 ops.set_clipboard_text(&text)
                     .map_err(|_| ActionError::clipboard())?;
@@ -600,9 +605,19 @@ pub fn execute_rule_action_with(
                     ..Default::default()
                 })
             }
+            OutputDecision::Popup { copy_on_popup } => {
+                if copy_on_popup {
+                    ops.set_clipboard_text(&output)
+                        .map_err(|_| ActionError::clipboard())?;
+                }
+                Ok(ActionReport {
+                    copied: copy_on_popup,
+                    popup_text: Some(output),
+                    ..Default::default()
+                })
+            }
             OutputDecision::None => Ok(ActionReport::default()),
             OutputDecision::Preview(_) => Err(ActionError::preview_not_supported()),
-            OutputDecision::Popup { .. } => Err(ActionError::unsupported_output_mode()),
         };
     }
 
@@ -976,12 +991,28 @@ impl DeliverySink for ActionSink {
                                 crate::log_event(&format!("replace output failed code={code}"));
                             }
                         }
+                        let label = toolbar_label(&rule);
                         if let Some(pending) = report.pending_prompt {
-                            let label = toolbar_label(&rule);
                             self.requests.publish(ToolbarRequest {
                                 generation: result.generation,
                                 shortcut: result.shortcut,
                                 pending_prompt: Some((label, Arc::from(pending))),
+                                result_popup: None,
+                                selection: String::new(),
+                                bounds: result.bounds,
+                                trigger_pos: result.trigger_pos,
+                                source_window: result.source_window,
+                                source_app: result.source_app,
+                                entries: Vec::new(),
+                                overflow: Vec::new(),
+                            });
+                            (self.notify)();
+                        } else if let Some(text) = report.popup_text {
+                            self.requests.publish(ToolbarRequest {
+                                generation: result.generation,
+                                shortcut: result.shortcut,
+                                pending_prompt: None,
+                                result_popup: Some((label, text, result.text.clone())),
                                 selection: String::new(),
                                 bounds: result.bounds,
                                 trigger_pos: result.trigger_pos,
@@ -1018,6 +1049,7 @@ impl DeliverySink for ActionSink {
                     generation: result.generation,
                     shortcut,
                     pending_prompt: None,
+                    result_popup: None,
                     selection: result.text,
                     bounds: result.bounds,
                     trigger_pos: result.trigger_pos,
@@ -1068,6 +1100,7 @@ impl DeliverySink for ActionSink {
             generation: request.generation,
             shortcut: LONG_PRESS_SHORTCUT.to_string(),
             pending_prompt: None,
+            result_popup: None,
             selection: String::new(),
             bounds: None,
             trigger_pos: request.trigger_pos,
@@ -1341,6 +1374,37 @@ mod tests {
         let hidden: Vec<&str> = req.overflow.iter().map(|e| e.label.as_str()).collect();
         assert_eq!(visible, vec!["复制"]);
         assert_eq!(hidden, vec!["打开链接"]);
+    }
+
+    #[test]
+    fn quiet_popup_output_publishes_generic_result_popup_request() {
+        use rustytext_core::model::OutputMode;
+        let mut popup_rule = rule("reverse", "");
+        popup_rule.output_mode = Some(OutputMode::Popup);
+        let config = Arc::new(base_config(ExecutionMode::Quiet, vec![popup_rule]));
+        let requests = ToolbarRequests::new();
+        let notified = Arc::new(AtomicUsize::new(0));
+        let flag = Arc::clone(&notified);
+        let notify: Notifier = Arc::new(move || {
+            flag.fetch_add(1, Ordering::Relaxed);
+        });
+        let mut sink = ActionSink::new(
+            Arc::clone(&config),
+            Arc::clone(&requests),
+            notify,
+            Box::new(MockOps::default()),
+            Arc::new(ActionStats::default()),
+        );
+        sink.deliver(delivery("abc"));
+        let req = requests.take().expect("popup toolbar request");
+        let (title, text, source) = req.result_popup.expect("result popup payload");
+        assert!(!title.is_empty());
+        assert_eq!(text, "cba");
+        assert_eq!(source, "abc");
+        assert!(req.pending_prompt.is_none());
+        assert!(req.entries.is_empty());
+        assert_eq!(req.source_window, Some(99));
+        assert_eq!(notified.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -2039,18 +2103,35 @@ mod tests {
         assert_eq!(ops.written.last().map(String::as_str), Some("out"));
         let mut popup = base.clone();
         popup.output_mode = Some(OutputMode::Popup);
-        assert_eq!(
-            execute_rule_action_with(&popup, "x", &config, &mut ops, &services)
-                .unwrap_err()
-                .code,
-            "unsupported_output_mode"
-        );
+        let before_writes = ops.written.len();
+        let report = execute_rule_action_with(&popup, "x", &config, &mut ops, &services).unwrap();
+        assert_eq!(report.popup_text.as_deref(), Some("out"));
+        assert!(report.replace_text.is_none());
+        assert!(!report.copied);
+        assert_eq!(ops.written.len(), before_writes);
+
+        let mut popup_copy = popup.clone();
+        popup_copy.clipboard = Some(true);
+        let report =
+            execute_rule_action_with(&popup_copy, "x", &config, &mut ops, &services).unwrap();
+        assert_eq!(report.popup_text.as_deref(), Some("out"));
+        assert!(report.copied);
+        assert_eq!(ops.written.last().map(String::as_str), Some("out"));
         let mut with_clip = base.clone();
         with_clip.clipboard = Some(true);
         let report =
             execute_rule_action_with(&with_clip, "x", &config, &mut ops, &services).unwrap();
         assert!(report.copied);
         assert_eq!(ops.written.last().map(String::as_str), Some("out"));
+
+        // Script-level default output applies when the rule follows the action.
+        let mut script_popup_cfg = config.clone();
+        script_popup_cfg.scripts[0].output_mode = Some(OutputMode::Popup);
+        let report =
+            execute_rule_action_with(&base, "x", &script_popup_cfg, &mut ops, &services).unwrap();
+        assert_eq!(report.popup_text.as_deref(), Some("out"));
+        assert!(report.replace_text.is_none());
+        assert!(!report.copied);
     }
 
     #[test]

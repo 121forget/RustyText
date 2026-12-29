@@ -583,6 +583,31 @@ impl ToolbarController {
         )
     }
 
+    /// Presents plain output from a quiet rule (script or builtin) in the
+    /// shared result popup window without showing the toolbar itself.
+    pub fn show_result_text(
+        &mut self,
+        title: &str,
+        text: String,
+        source: String,
+        anchor: Point,
+        source_window: Option<isize>,
+    ) -> Result<(), String> {
+        self.ensure_window()?;
+        let state = self.state.as_mut().expect("toolbar state");
+        hide_state(self.hwnd as HWND, state);
+        state.source_window = source_window;
+        let config = state.config.load();
+        open_result(
+            state,
+            crate::result_popup::ResultRequest::Text { text, source },
+            title,
+            anchor,
+            &config.settings,
+            None,
+        )
+    }
+
     /// Shows (or replaces) the toolbar for `request`. Returns the physical
     /// rectangle it occupies.
     pub fn show(&mut self, request: ToolbarRequest) -> Result<Rect, String> {
@@ -2176,6 +2201,7 @@ unsafe fn execute_entry(hwnd: HWND, state: &mut ToolbarWindowState, entry: Toolb
         Err(err) => {
             state.stats.actions_failed.fetch_add(1, Ordering::Relaxed);
             let message = format_action_error(&err);
+            crate::log_event(&format!("action failed: {message}"));
             show_error_for_state(hwnd, state, &message);
         }
     }
@@ -2764,6 +2790,7 @@ mod tests {
                 .show(ToolbarRequest {
                     generation,
                     pending_prompt: None,
+                    result_popup: None,
                     shortcut: String::new(),
                     selection: "这是一段中文，用来验证工具栏翻译会显示结果。".into(),
                     bounds: None,
@@ -3120,6 +3147,7 @@ mod tests {
         let req = ToolbarRequest {
             generation: 1,
             pending_prompt: None,
+            result_popup: None,
             shortcut: "MouseClick+MouseMove".into(),
             selection: "x".into(),
             bounds: Some(SelectionBounds {

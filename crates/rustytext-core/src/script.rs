@@ -78,6 +78,9 @@ pub enum ScriptError {
     MissingRuntime(ScriptLanguage),
     SpawnFailed,
     Failed,
+    /// Interpreter was terminated before user code started (exit code 5 with
+    /// no stderr), typically by endpoint security / application control.
+    BlockedByPolicy,
     Timeout,
     OutputTooLarge,
     InvalidOutput,
@@ -90,6 +93,7 @@ impl ScriptError {
             Self::MissingRuntime(_) => "script_runtime_missing",
             Self::SpawnFailed => "script_spawn_failed",
             Self::Failed => "script_failed",
+            Self::BlockedByPolicy => "script_blocked",
             Self::Timeout => "script_timeout",
             Self::OutputTooLarge => "script_output_too_large",
             Self::InvalidOutput => "script_invalid_output",

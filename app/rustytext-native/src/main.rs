@@ -64,14 +64,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
     DispatchMessageW, FindWindowW, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId,
     IsIconic, LoadCursorW, LoadIconW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SendMessageTimeoutW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage,
-    IDC_ARROW,
-    IDI_APPLICATION, IMAGE_ICON, LR_LOADFROMFILE, MB_ICONERROR, MB_OK, MSGF_MENU,
-    SMTO_ABORTIFHUNG, WM_COPYDATA,
-    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SW_RESTORE, SW_SHOWNORMAL,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DRAWITEM, WM_ENTERIDLE, WM_LBUTTONUP,
-    WM_MEASUREITEM, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER,
-    WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+    RegisterClassW, SendMessageTimeoutW, SetForegroundWindow, SetTimer, ShowWindow,
+    TranslateMessage, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, LR_LOADFROMFILE, MB_ICONERROR, MB_OK,
+    MSGF_MENU, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SMTO_ABORTIFHUNG,
+    SW_RESTORE, SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_DRAWITEM,
+    WM_ENTERIDLE, WM_LBUTTONUP, WM_MEASUREITEM, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_THEMECHANGED, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 const APP_NAME: &str = "RustyText";
@@ -1384,6 +1382,19 @@ fn service_pending_toolbar() {
             }
             state.toolbar = Some(controller);
         }
+        if let Some((title, text, source)) = request.result_popup {
+            return state
+                .toolbar
+                .as_mut()
+                .expect("toolbar controller")
+                .show_result_text(
+                    &title,
+                    text,
+                    source,
+                    request.trigger_pos,
+                    request.source_window,
+                );
+        }
         if let Some((title, draft)) = request.pending_prompt {
             return state
                 .toolbar
@@ -1914,6 +1925,7 @@ fn sample_toolbar_request() -> actions::ToolbarRequest {
     actions::ToolbarRequest {
         generation: 0,
         pending_prompt: None,
+        result_popup: None,
         shortcut: "MouseClick+MouseMove".into(),
         selection: "RustyText toolbar smoke sample https://example.com".into(),
         bounds: None,

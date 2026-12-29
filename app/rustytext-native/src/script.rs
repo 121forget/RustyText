@@ -179,8 +179,29 @@ impl ScriptRunner {
                     .collect()
             })
             .unwrap_or_default();
-        dirs.extend(self.extra_dirs.iter().cloned());
-        dirs
+        // IDE/agent hosts prepend their own managed Node.js/Python to PATH.
+        // Those builds are tied to the host's startup shims and are not meant
+        // to be used as the user's standalone script interpreter. Prefer the
+        // standard system installations instead.
+        dirs.retain(|p| {
+            let s = p.to_string_lossy().to_ascii_lowercase();
+            !s.contains(".workbuddy\\binaries\\node")
+                && !s.contains("\\workbuddy\\versions\\")
+                && !s.contains("\\sandbox-center-runtime-kit\\shim")
+        });
+        // Put well-known system interpreter directories ahead of remaining PATH
+        // entries so a user-level install wins over incidental PATH injections.
+        let mut preferred: Vec<PathBuf> = self
+            .extra_dirs
+            .iter()
+            .filter(|p| {
+                let s = p.to_string_lossy().to_ascii_lowercase();
+                !s.contains("windowsapps")
+            })
+            .cloned()
+            .collect();
+        preferred.extend(dirs);
+        preferred
     }
 
     fn child_path(&self) -> Option<std::ffi::OsString> {
@@ -282,33 +303,43 @@ impl ScriptRunner {
         let result = match lang {
             ScriptLanguage::Javascript => {
                 let wrapped = script::wrap_js_action(&data, code);
-                let args: &[&str] = match runtime.kind {
-                    RuntimeKind::Deno => &["eval"],
-                    _ => &["-e"],
-                };
+                let script_file = write_temp_script(&wrapped, "js")?;
                 let mut command = Command::new(&runtime.program);
-                for arg in args {
-                    command.arg(arg);
+                match runtime.kind {
+                    RuntimeKind::Deno => {
+                        command.arg("run").arg("--allow-all").arg(&script_file);
+                    }
+                    _ => {
+                        command.arg(&script_file);
+                    }
                 }
-                command.arg(&wrapped);
-                self.run_command(command, None).and_then(|stdout| {
-                    script::parse_json_string_output(&String::from_utf8_lossy(&stdout))
-                })
+                let result = self
+                    .run_command(command, None, &input.selection)
+                    .and_then(|stdout| {
+                        script::parse_json_string_output(&String::from_utf8_lossy(&stdout))
+                    });
+                let _ = std::fs::remove_file(&script_file);
+                result
             }
             ScriptLanguage::Python => {
                 let wrapped = script::wrap_python(&data, code);
+                let script_file = write_temp_script(&wrapped, "py")?;
                 let mut command = Command::new(&runtime.program);
-                command.arg("-c").arg(&wrapped);
+                command.arg(&script_file);
                 #[cfg(windows)]
                 command.env("PYTHONIOENCODING", "utf-8");
-                self.run_command(command, None).and_then(|stdout| {
-                    script::parse_json_string_output(&String::from_utf8_lossy(&stdout))
-                })
+                let result = self
+                    .run_command(command, None, &input.selection)
+                    .and_then(|stdout| {
+                        script::parse_json_string_output(&String::from_utf8_lossy(&stdout))
+                    });
+                let _ = std::fs::remove_file(&script_file);
+                result
             }
             ScriptLanguage::Shell => {
                 let shell_script = script::build_shell_script(&data, code);
                 let command = Command::new(&runtime.program);
-                self.run_command(command, Some(&shell_script))
+                self.run_command(command, Some(&shell_script), &input.selection)
                     .map(|stdout| script::parse_trimmed_output(&String::from_utf8_lossy(&stdout)))
             }
             ScriptLanguage::Powershell => {
@@ -321,7 +352,7 @@ impl ScriptRunner {
                     .arg("-EncodedCommand")
                     .arg(encoded)
                     .env(POWERSHELL_DATA_ENV, &data);
-                self.run_command(command, None)
+                self.run_command(command, None, &input.selection)
                     .map(|stdout| script::parse_trimmed_output(&String::from_utf8_lossy(&stdout)))
             }
         };
@@ -355,18 +386,20 @@ impl ScriptRunner {
         let runtime = self.resolve_or_count(language)?;
         let data = script::predicate_input_json(selection, app_id);
         let wrapped = script::wrap_js_predicate(&data, code);
-        let args: &[&str] = match runtime.kind {
-            RuntimeKind::Deno => &["eval"],
-            _ => &["-e"],
-        };
+        let script_file = write_temp_script(&wrapped, "js")?;
         let mut command = Command::new(&runtime.program);
-        for arg in args {
-            command.arg(arg);
+        match runtime.kind {
+            RuntimeKind::Deno => {
+                command.arg("run").arg("--allow-all").arg(&script_file);
+            }
+            _ => {
+                command.arg(&script_file);
+            }
         }
-        command.arg(&wrapped);
         let result = self
-            .run_command(command, None)
+            .run_command(command, None, selection)
             .and_then(|stdout| script::parse_predicate_output(&String::from_utf8_lossy(&stdout)));
+        let _ = std::fs::remove_file(&script_file);
         match &result {
             Ok(_) => {
                 self.stats.succeeded.fetch_add(1, Ordering::Relaxed);
@@ -387,6 +420,7 @@ impl ScriptRunner {
         &self,
         mut command: Command,
         stdin_data: Option<&str>,
+        sensitive: &str,
     ) -> Result<Vec<u8>, ScriptError> {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         if stdin_data.is_some() {
@@ -397,11 +431,37 @@ impl ScriptRunner {
         if let Some(path) = self.child_path() {
             command.env("PATH", path);
         }
+        // Host processes (IDEs, Electron wrappers) may inject interpreter
+        // startup options such as NODE_OPTIONS --require shims. Those hooks
+        // can make external script runtimes fail before user code starts.
+        // Script actions should run in a clean interpreter environment.
+        for key in [
+            "NODE_OPTIONS",
+            "ELECTRON_RUN_AS_NODE",
+            "NODE_PATH",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+        ] {
+            command.env_remove(key);
+        }
         #[cfg(windows)]
         {
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = command.spawn().map_err(|_| ScriptError::SpawnFailed)?;
+        let mut child = command.spawn().map_err(|error| {
+            crate::log_event(&format!(
+                "script spawn failed program={} os_error={:?}",
+                command.get_program().to_string_lossy(),
+                error.raw_os_error()
+            ));
+            #[cfg(windows)]
+            if error.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DISABLED_BY_POLICY as i32)
+            {
+                return ScriptError::BlockedByPolicy;
+            }
+            ScriptError::SpawnFailed
+        })?;
         let stdout = child.stdout.take().ok_or(ScriptError::SpawnFailed)?;
         let stderr = child.stderr.take().ok_or(ScriptError::SpawnFailed)?;
         let max_output = self.max_output;
@@ -445,7 +505,7 @@ impl ScriptRunner {
         };
 
         let mut stdout = Vec::new();
-        let mut stderr_len = 0usize;
+        let mut stderr = Vec::new();
         let mut overflow = false;
         let deadline = Instant::now() + Duration::from_millis(1000);
         for _ in 0..2 {
@@ -455,7 +515,7 @@ impl ScriptRunner {
                     overflow = data.len() > max_output;
                     stdout = data;
                 }
-                Ok((1, data)) => stderr_len = data.len(),
+                Ok((1, data)) => stderr = data,
                 Ok(_) => {}
                 Err(_) => break,
             }
@@ -464,7 +524,6 @@ impl ScriptRunner {
         // child holding the pipes is abandoned without blocking shutdown.
         drop(stdout_handle);
         drop(stderr_handle);
-        let _ = stderr_len;
 
         if timed_out {
             return Err(ScriptError::Timeout);
@@ -474,7 +533,29 @@ impl ScriptRunner {
         }
         match status {
             Some(status) if status.success() => Ok(stdout),
-            _ => Err(ScriptError::Failed),
+            other => {
+                // Keep the detailed interpreter error in the local log only
+                // (redacting the selection), so failures are diagnosable without
+                // exposing selected text in the UI.
+                let mut detail = String::from_utf8_lossy(&stderr).into_owned();
+                if sensitive.len() >= 2 {
+                    detail = detail.replace(sensitive, "[redacted]");
+                }
+                let detail: String = detail
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(300)
+                    .collect();
+                crate::log_event(&format!(
+                    "script failed program={} status={:?} stderr={}",
+                    command.get_program().to_string_lossy(),
+                    other,
+                    detail
+                ));
+                Err(ScriptError::Failed)
+            }
         }
     }
 }
@@ -499,6 +580,21 @@ fn read_bounded<R: std::io::Read>(mut reader: R, max: usize) -> Vec<u8> {
         }
     }
     kept
+}
+
+/// Writes a wrapped script to a short-lived temp file so interpreters receive
+/// only a plain path argument. Passing large Unicode script bodies through
+/// `node -e` / `python -c` is fragile on Windows (command-line quoting and
+/// length limits), and can fail before the script even runs.
+fn write_temp_script(code: &str, ext: &str) -> Result<PathBuf, ScriptError> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = env::temp_dir().join(format!(
+        "rustytext-script-{}-{seq}.{ext}",
+        std::process::id()
+    ));
+    std::fs::write(&path, code).map_err(|_| ScriptError::SpawnFailed)?;
+    Ok(path)
 }
 
 fn candidate_programs(lang: ScriptLanguage) -> &'static [(&'static str, RuntimeKind)] {

@@ -3525,7 +3525,7 @@ impl SettingsView {
                 ToggleTarget::PopupLineWrapping,
                 cx,
             ))
-            .child(self.hint("AI 对话、翻译与内置文本处理的结果会打开结果弹窗，应用圆角、透明度和字号设置；脚本的弹窗输出暂不支持。"));
+            .child(self.hint("AI 对话、翻译、内置文本处理与脚本的弹窗结果都会打开通用结果弹窗（支持复制、置顶、查看原文等），并应用圆角、透明度和字号设置。"));
 
         div()
             .flex()
@@ -4403,12 +4403,17 @@ impl SettingsView {
                             .flex_row()
                             .gap_1()
                             .when(!settings_model::action_is_group(&rule.action), |el| {
+                                let script_default = settings_model::script_action_default_hint(
+                                    &self.draft,
+                                    &rule.action,
+                                );
                                 el.child(
                                     output_mode_button(
                                         palette,
                                         format!("rule-output-{si}-{ri}"),
                                         &rule.action,
                                         settings_model::rule_output(rule),
+                                        script_default.as_deref(),
                                     )
                                     .on_click(cx.listener({
                                         let name = name.to_string();
@@ -5244,12 +5249,17 @@ impl SettingsView {
                             .text_color(rgb(palette.text_soft))
                             .child(item_label),
                     )
-                    .child(
+                    .child({
+                        let script_default = settings_model::script_action_default_hint(
+                            &self.draft,
+                            &item.action,
+                        );
                         output_mode_button(
                             palette,
                             format!("group-output-{name}-{index}-{ai}"),
                             &item.action,
                             output,
+                            script_default.as_deref(),
                         )
                         .on_click(cx.listener({
                             let group_id = group_id.to_string();
@@ -5263,8 +5273,8 @@ impl SettingsView {
                                 this.issues.clear();
                                 cx.notify();
                             }
-                        })),
-                    )
+                        }))
+                    })
                     .child(
                         icon_button_labeled(
                             palette,
@@ -5911,6 +5921,47 @@ impl SettingsView {
                         }
                     })),
                 )
+                .child({
+                    let script = &self.draft.scripts[index];
+                    let default_label = settings_model::script_default_output_label(
+                        settings_model::action_output(script.output_mode, script.clipboard),
+                    );
+                    setting_row(
+                        palette,
+                        "默认输出",
+                        Some("规则输出方式选「跟随动作」时使用此默认；规则单独指定输出方式时以规则为准。点击右侧按钮切换。"),
+                        button(
+                            palette,
+                            format!("script-default-output-{index}"),
+                            default_label,
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(script) = this.draft.scripts.get_mut(index) {
+                                let current = settings_model::action_output(
+                                    script.output_mode,
+                                    script.clipboard,
+                                );
+                                // Follow and Copy both mean the built-in copy default;
+                                // skip the duplicate stop so every click visibly changes.
+                                let next = match current {
+                                    settings_model::ActionOutput::Follow
+                                    | settings_model::ActionOutput::Copy => {
+                                        settings_model::ActionOutput::Popup
+                                    }
+                                    other => other.next(),
+                                };
+                                settings_model::set_action_output(
+                                    &mut script.output_mode,
+                                    &mut script.clipboard,
+                                    next,
+                                );
+                                cx.notify();
+                            }
+                        }))
+                        .into_any_element(),
+                    )
+                })
                 .child(self.field_block(&field("script"))),
             Tab::Searchers => panel.child(self.field_block(&field("url"))),
             _ => unreachable!(),
@@ -7464,56 +7515,47 @@ impl SettingsView {
                     })
                     .child(settings_divider(palette))
                     .child(
-                        text_link(palette, "about-open-repository")
-                            .self_start()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(AppIcon::GitHub.svg(16.0, rgb(palette.accent)))
-                            .child("GitHub 仓库")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !crate::platform::open_target(REPOSITORY_URL) {
-                                    this.banner = Some(Banner::err("无法打开 GitHub 仓库。"));
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(settings_divider(palette))
-                    .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_3()
+                            .gap_5()
                             .child(
-                                button_with_icon(
-                                    palette,
-                                    "about-open-website",
-                                    AppIcon::Globe,
-                                    "网站与动作库",
-                                    false,
-                                )
-                                .when(WEBSITE_URL.trim().is_empty(), |btn| {
-                                    btn.opacity(0.5).cursor_default()
-                                })
-                                .when(!WEBSITE_URL.trim().is_empty(), |btn| {
-                                    btn.on_click(cx.listener(|this, _, _, cx| {
+                                text_link(palette, "about-open-repository")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(AppIcon::GitHub.svg(16.0, rgb(palette.accent)))
+                                    .child("GitHub 仓库")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !crate::platform::open_target(REPOSITORY_URL) {
+                                            this.banner =
+                                                Some(Banner::err("无法打开 GitHub 仓库。"));
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child({
+                                let mut website = text_link(palette, "about-open-website")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(AppIcon::Globe.svg(16.0, rgb(palette.accent)))
+                                    .child("网站与动作库");
+                                if WEBSITE_URL.trim().is_empty() {
+                                    website = website.opacity(0.5).cursor_default();
+                                } else {
+                                    website = website.on_click(cx.listener(|this, _, _, cx| {
                                         if !crate::platform::open_target(WEBSITE_URL) {
                                             this.banner =
                                                 Some(Banner::err("无法打开网站链接。"));
                                             cx.notify();
                                         }
-                                    }))
-                                }),
-                            )
-                            .when(WEBSITE_URL.trim().is_empty(), |row| {
-                                row.child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(rgb(palette.muted))
-                                        .child("即将上线（网站发布后开放跳转）"),
-                                )
+                                    }));
+                                }
+                                website
                             }),
                     ),
             )
@@ -8132,8 +8174,10 @@ fn output_mode_button(
     id: impl Into<ElementId>,
     action: &str,
     output: settings_model::ActionOutput,
+    script_default: Option<&str>,
 ) -> Button {
-    let label = settings_model::action_output_label(action, output);
+    let label =
+        settings_model::action_output_label_with_default(action, output, script_default);
     Button::new(id)
         .ghost()
         .size(px(32.0))

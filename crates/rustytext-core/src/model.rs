@@ -290,6 +290,12 @@ pub struct Script {
     pub lang: Option<ScriptLang>,
     #[serde(default)]
     pub script: String,
+    /// Script-level default output when a rule uses "follow action"
+    /// (`outputMode` + `clipboard` mirror `Rule`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_mode: Option<OutputMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard: Option<bool>,
     #[serde(default, flatten, skip_serializing_if = "is_empty_map")]
     pub extra: Map<String, Value>,
 }
