@@ -33,11 +33,11 @@ RustyText is a native Windows text-selection toolbar rewritten and extended from
 
 ### v0.5.4
 
-- **Result popup for scripts**: script actions now support "Popup" and "Popup + Copy" output through the shared result window (copy, pin, insert, view source, corner radius/opacity/font size), for both toolbar clicks and quiet keyboard shortcuts. The Text Statistics package now defaults to popup output.
-- **Script default output**: the script editor adds a "Default output" button (Copy / Popup / Popup + Copy / Replace / None). Rules set to "Follow action" use it; an explicit rule output still takes precedence.
-- **Import report accuracy**: aligned import capability checks with the runtime so script popups, default outputs, predicate scripts, and action groups are no longer falsely flagged as unsupported.
-- **About page links**: "GitHub repository" and "Website & Action Library" now appear on one row with matching icon + text link styling.
-- **Script execution reliability**: isolated child interpreters from host-injected startup options, switched to temporary script files, prefer standard system Node.js/Python over IDE-managed runtimes, and show a clear hint when endpoint security blocks an interpreter.
+- **Script result popup** — Script actions support “Popup” and “Popup + Copy” from the selection toolbar and quiet keyboard shortcuts. The shared result window supports copying, pinning, inserting, and viewing the source text. It uses the configured corner radius, opacity, and font size. The Text Statistics action package defaults to popup output when imported.
+- **Default script output** — The script editor adds a “Default output” button with five choices (Copy, Popup, Popup + Copy, Direct replace, and No output). Rules set to “Follow action” use the script default. An explicit rule setting takes precedence.
+- **Import preview** — Corrected support status for script popups, default script output, predicate scripts, and action groups.
+- **About page links** — “GitHub repository” and “Website & Action Library” now appear side by side with icons and text.
+- **Script execution reliability** — Interpreter startup clears options injected by the host and automatic discovery prefers standalone Node.js and Python installations. JavaScript and Python actions and JavaScript predicates run from temporary files. Execution failures are logged, and the app shows a specific message when Windows application control explicitly denies interpreter startup.
 
 ### v0.5.3
 
