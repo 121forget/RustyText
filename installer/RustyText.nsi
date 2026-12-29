@@ -17,7 +17,7 @@
 Unicode true
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.5.3"
+  !define APP_VERSION "0.5.4"
 !endif
 !ifndef SOURCE_EXE
   !define SOURCE_EXE "..\target\release\rustytext.exe"

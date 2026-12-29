@@ -1123,10 +1123,16 @@ impl ActionOutput {
 
 /// Label for the output button. `Follow` appends the action's own default so
 /// the effective behavior stays visible before clicking through options.
-pub fn action_output_label(action: &str, output: ActionOutput) -> String {
+pub fn action_output_label_with_default(
+    action: &str,
+    output: ActionOutput,
+    script_default: Option<&str>,
+) -> String {
     match output {
         ActionOutput::Follow => {
-            let default = if action == "latex_to_omml" {
+            let default = if let Some(custom) = script_default {
+                custom
+            } else if action == "latex_to_omml" {
                 "弹窗"
             } else if action == "open_urls"
                 || action == "open_paths"
@@ -1143,6 +1149,68 @@ pub fn action_output_label(action: &str, output: ActionOutput) -> String {
             format!("跟随动作（{default}）")
         }
         other => other.label().to_string(),
+    }
+}
+
+/// Label for the script editor's own default output button. The editor itself
+/// configures the default, so `Follow` (built-in copy default) is shown plainly
+/// as `复制` rather than a redundant "默认（复制）".
+pub fn script_default_output_label(output: ActionOutput) -> String {
+    match output {
+        ActionOutput::Follow => "复制".to_string(),
+        other => other.label().to_string(),
+    }
+}
+
+/// When `action` is `script-<id>`, returns the short label of the script's
+/// configured default output (e.g. "弹窗") for the "跟随动作（…）" hint.
+/// Returns `None` when the script itself uses the built-in default (copy).
+/// 维护标记：与 `executor.rs::decide_script_output` 的解析规则保持一致。
+pub fn script_action_default_hint(config: &ConfigFile, action: &str) -> Option<String> {
+    let id = action.strip_prefix("script-")?;
+    let script = config.scripts.iter().find(|s| s.id == id)?;
+    let label = match action_output(script.output_mode, script.clipboard) {
+        ActionOutput::Follow => return None,
+        ActionOutput::Copy => "复制",
+        ActionOutput::Popup => "弹窗",
+        ActionOutput::PopupCopy => "弹窗 + 复制",
+        ActionOutput::Replace => "直接替换",
+        ActionOutput::Silent => "无输出",
+    };
+    Some(label.to_string())
+}
+
+#[cfg(test)]
+mod script_default_tests {
+    use super::*;
+    use rustytext_core::model::Script;
+
+    #[test]
+    fn script_default_labels_and_follow_hint_match_runtime() {
+        assert_eq!(script_default_output_label(ActionOutput::Follow), "复制");
+        assert_eq!(script_default_output_label(ActionOutput::Popup), "弹窗");
+        let mut cfg = ConfigFile::default();
+        cfg.scripts.push(Script {
+            id: "文本统计".into(),
+            output_mode: Some(OutputMode::Popup),
+            ..Default::default()
+        });
+        let hint = script_action_default_hint(&cfg, "script-文本统计");
+        assert_eq!(hint.as_deref(), Some("弹窗"));
+        assert_eq!(
+            action_output_label_with_default("script-文本统计", ActionOutput::Follow, hint.as_deref()),
+            "跟随动作（弹窗）"
+        );
+        // Built-in default script returns None -> falls back to copy hint.
+        cfg.scripts.push(Script {
+            id: "plain".into(),
+            ..Default::default()
+        });
+        assert!(script_action_default_hint(&cfg, "script-plain").is_none());
+        assert!(script_action_default_hint(&cfg, "script-missing").is_none());
+        assert!(script_action_default_hint(&cfg, "copy").is_none());
+        let label = action_output_label_with_default("script-文本统计", ActionOutput::Copy, hint.as_deref());
+        assert_eq!(label, "复制", "rule-level explicit output ignores script default");
     }
 }
 
@@ -1637,7 +1705,9 @@ pub fn move_provider(config: &mut ConfigFile, index: usize, delta: isize) {
 }
 
 /// Action suggestions shown as a hint in the rules editor.
-pub const ACTION_HINTS: &str = "动作：copy、open_urls、open_paths、go_to_location（跳到编辑器，仅工具栏点击，选中 文件:行[:列]）、命名/文本转换（camel_case、snake_case、deburr 等）、latex_to_omml（LaTeX 转 OMML）、searcher-<id>、prompt-<id>、script-<id>；cut/paste 暂不支持；输出默认跟随动作（内置文本处理动作默认直接替换，latex_to_omml 默认打开结果弹窗，其余默认复制），可切换为复制、弹窗、弹窗+复制、直接替换或无输出";
+// 维护标记：修改此处支持范围提示时，请同步检查导入报告 crates/rustytext-core/src/import.rs
+// 的 ImportStatus 判定，确保提示、报告与运行时三者一致。
+pub const ACTION_HINTS: &str = "动作：copy、open_urls、open_paths、go_to_location（跳到编辑器，仅工具栏点击，选中 文件:行[:列]）、命名/文本转换（camel_case、snake_case、deburr 等）、latex_to_omml（LaTeX 转 OMML）、searcher-<id>、prompt-<id>、script-<id>；cut 暂不支持，paste 为模拟粘贴；输出默认跟随动作（内置文本处理动作默认直接替换，latex_to_omml 默认打开结果弹窗，脚本取脚本编辑页的「默认输出」设置、未设时默认复制），可切换为复制、弹窗、弹窗+复制、直接替换或无输出（弹窗对内置与脚本动作均打开通用结果弹窗）";
 /// Case suggestions shown as a hint in the rules editor.
 pub const CASE_HINTS: &str = "case：内置类型（url/email/numbers/latex/camel_case 等）、自然语言（en/zh/ja 等，Lingua）、编程语言（py/rs/js 等，启发式）、regexp-<id>、predicate-<id>（JS 条件）、model-<id>（推断暂不支持）或留空匹配全部";
 

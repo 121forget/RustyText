@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 
 use crate::config::{validate_config, ValidationIssue};
 use crate::constants::{
-    LLM_PROVIDERS, MODEL_MARK, POPUP_CORNER_RADIUS_MAX, POPUP_CORNER_RADIUS_MIN,
+    GROUP_MARK, LLM_PROVIDERS, MODEL_MARK, POPUP_CORNER_RADIUS_MAX, POPUP_CORNER_RADIUS_MIN,
     POPUP_FONT_SIZE_MAX, POPUP_FONT_SIZE_MIN, POPUP_OPACITY_MAX, POPUP_OPACITY_MIN, PREDICATE_MARK,
     PROMPT_MARK, REGEXP_MARK, SCRIPT_MARK, SEARCHER_MARK, TOOLBAR_ACTION_COUNT_MAX,
     TOOLBAR_ACTION_COUNT_MIN, TOOLBAR_ANIMATION_DURATION_MAX, TOOLBAR_ANIMATION_DURATION_MIN,
@@ -28,7 +28,7 @@ use crate::constants::{
 };
 use crate::matcher::{builtin_case, PROGRAMMING_CASES};
 use crate::model::{
-    ConfigFile, CustomProvider, DisplayMode, ExecutionMode, OutputMode, Rule, Shortcut,
+    ConfigFile, CustomProvider, DisplayMode, ExecutionMode, Rule, Shortcut,
     ToolbarAnimation, ToolbarPosition, ToolbarSize, NATURAL_CASES,
 };
 
@@ -164,6 +164,25 @@ const SUPPORTED_TEXT_ACTIONS: [&str; 18] = [
     "copy",
 ];
 
+// ============================================================================
+// 维护标记（重要，更新时请勿遗忘）：
+// 本文件的 ImportStatus 判定必须与客户端真实运行时行为保持一致，不能只改报告不改
+// 运行时、或改了运行时却漏改这里的报告。改动下列任一行为时，请同步更新本文件
+// （is_supported_builtin_action / rule_support / report_rule / collect_native_report）、
+// 对应单元测试，以及 app/rustytext-native/src/ui/settings_model.rs 的 ACTION_HINTS：
+// - 脚本输出方式（Popup 走通用结果窗口 result_popup.rs、preview 未实现、Replace / Copy
+//   默认值）与内置动作、group-*、editor_jump_location 执行支持范围：
+//     app/rustytext-native/src/actions.rs（execute_rule_action_inner 及 OutputDecision 分支）
+// - 文本内置动作实现列表：crates/rustytext-core/src/executor.rs
+// - 条件脚本、语言匹配（Lingua 代码）、predicate-* 匹配支持：
+//     crates/rustytext-core/src/matcher.rs、crates/rustytext-core/src/scripts.rs
+// - 引用存在性校验（悬空 script/model/predicate 会阻断应用）：
+//     crates/rustytext-core/src/config.rs（validate_config）
+// - 工具栏模式与静默模式下 group / editor jump 的可用性：
+//     crates/rustytext-core/src/toolbar.rs
+// 背景：曾出现运行时已支持脚本/条件脚本/paste 等，但本报告表停留在早期阶段而误报
+// 「不支持」的问题（如 text-statistics.json 导入误报）。
+// ============================================================================
 fn is_supported_builtin_action(action: &str) -> bool {
     matches!(action, "copy" | "open_urls" | "open_paths")
         || SUPPORTED_TEXT_ACTIONS.contains(&action)
@@ -191,16 +210,38 @@ fn item(
     });
 }
 
-fn rule_support(config: &ConfigFile, rule: &Rule, case_converted: bool) -> (ImportStatus, String) {
+fn rule_support(
+    config: &ConfigFile,
+    rule: &Rule,
+    case_converted: bool,
+    shortcut_mode: ExecutionMode,
+) -> (ImportStatus, String) {
     let mut reasons: Vec<String> = Vec::new();
     let converted = case_converted;
     let action = rule.action.as_str();
-    if action.is_empty() || is_supported_builtin_action(action) {
-        // supported builtin
+    if action.is_empty() || is_supported_builtin_action(action) || action == "paste" {
+        // supported builtin (`paste` sends paste input directly in actions.rs)
+    } else if action == "cut" {
+        reasons.push("剪切（cut）模拟暂不支持，规则已保留".into());
     } else if let Some(id) = action.strip_prefix(SCRIPT_MARK) {
-        reasons.push(format!("脚本动作 script-{id} 的运行时尚未实现，规则已保留"));
-    } else if action == "cut" || action == "paste" {
-        reasons.push("剪切/粘贴模拟暂不支持，规则已保留".into());
+        if !config.scripts.iter().any(|s| s.id == id) {
+            reasons.push(format!("引用的脚本 '{id}' 不存在"));
+        }
+        // scripts.rs execution supports copy/replace/none/popup (popup opens the
+        // shared result popup window via popup_text in actions.rs); preview is not.
+    } else if let Some(id) = action.strip_prefix(GROUP_MARK) {
+        if shortcut_mode != ExecutionMode::Toolbar {
+            reasons.push("动作组（group-）仅支持工具栏模式，静默模式下不会执行".into());
+        }
+        if !config.action_groups.iter().any(|g| g.id == id) {
+            reasons.push(format!("引用的动作组 '{id}' 不存在"));
+        }
+    } else if action == "extension-editor-jump" {
+        if shortcut_mode != ExecutionMode::Toolbar {
+            reasons.push("编辑器跳转动作仅支持工具栏模式，静默模式下不会执行".into());
+        }
+    } else if crate::extensions::is_action(action) {
+        // Third-party extension actions are executed by third_party_extensions::transform.
     } else if let Some(id) = action.strip_prefix(PROMPT_MARK) {
         if config.prompts.iter().any(|p| p.id == id) {
             // prompt action starts a background AI session (T12)
@@ -217,14 +258,8 @@ fn rule_support(config: &ConfigFile, rule: &Rule, case_converted: bool) -> (Impo
         reasons.push(format!("不支持的动作 '{action}'，规则已保留"));
     }
 
-    if let Some(mode) = rule.output_mode {
-        match mode {
-            OutputMode::Replace => {
-                reasons.push("输出方式 replace（替换选区）暂未实现，规则已保留".into())
-            }
-            // Popup results are shown in the existing result window.
-            OutputMode::Popup => {}
-        }
+    if rule.preview == Some(true) {
+        reasons.push("预览（preview）输出方式暂未实现，规则已保留".into());
     }
 
     let case = rule.case.as_str();
@@ -242,15 +277,17 @@ fn rule_support(config: &ConfigFile, rule: &Rule, case_converted: bool) -> (Impo
         } else if let Some(id) = case.strip_prefix(PREDICATE_MARK) {
             if !config.predicates.iter().any(|p| p.id == id) {
                 reasons.push(format!("引用的条件脚本 '{id}' 不存在"));
-            } else {
-                reasons.push("JS 条件匹配器尚未接入，规则已保留".into());
             }
-        } else if builtin_case(case).is_some() {
-            // supported builtin case
-        } else if PROGRAMMING_CASES.contains(&case) {
-            reasons.push(format!("编程语言匹配 '{case}' 尚未接入，规则已保留"));
-        } else if NATURAL_CASES.iter().any(|(value, _)| *value == case) {
-            reasons.push(format!("自然语言匹配 '{case}' 尚未接入，规则已保留"));
+            // Existing predicates are evaluated via AppMatcherSupport::predicate_matches.
+        } else if builtin_case(case).is_some()
+            || case == "editor_jump_location"
+            || crate::extensions::is_case(case)
+            || PROGRAMMING_CASES.contains(&case)
+            || NATURAL_CASES.iter().any(|(value, _)| *value == case)
+        {
+            // Supported matchers: builtin cases, editor jump location, third-party
+            // extension cases, programming language heuristics and Lingua natural
+            // language detection (matcher.rs + support.rs).
         } else {
             reasons.push(format!("未知文本类型 '{case}'，规则已保留"));
         }
@@ -279,8 +316,9 @@ fn report_rule(
     base: &str,
     rule: &Rule,
     case_converted: bool,
+    shortcut_mode: ExecutionMode,
 ) {
-    let (status, message) = rule_support(config, rule, case_converted);
+    let (status, message) = rule_support(config, rule, case_converted, shortcut_mode);
     let label = format!(
         "规则 {}{}",
         if rule.id.is_empty() {
@@ -297,6 +335,90 @@ fn report_rule(
     item(items, base, label, status, message);
 }
 
+fn report_script_definition(
+    items: &mut Vec<ImportItemReport>,
+    index: usize,
+    script: &crate::model::Script,
+) {
+    let (status, message) = match &script.lang {
+        Some(lang) => {
+            let lang_name = match lang {
+                crate::model::ScriptLang::Javascript => "javascript",
+                crate::model::ScriptLang::Python => "python",
+                crate::model::ScriptLang::Shell => "shell",
+                crate::model::ScriptLang::Powershell => "powershell",
+            };
+            let probe_rule = crate::model::Rule {
+                action: format!("script-{}", script.id),
+                ..Default::default()
+            };
+            let default_hint = match crate::executor::decide_script_output(&probe_rule, script, "") {
+                crate::executor::OutputDecision::Popup { copy_on_popup: true } => {
+                    "，默认输出：弹窗 + 复制"
+                }
+                crate::executor::OutputDecision::Popup { .. } => "，默认输出：弹窗",
+                crate::executor::OutputDecision::Replace { .. } => "，默认输出：直接替换",
+                crate::executor::OutputDecision::None => "，默认输出：无输出",
+                _ => "",
+            };
+            (
+                ImportStatus::Supported,
+                format!(
+                    "脚本定义支持执行（{lang_name}，按需调用外部解释器{default_hint}）"
+                ),
+            )
+        }
+        None => (
+            ImportStatus::Unsupported,
+            "脚本未指定语言 lang，执行时会报语言缺失错误".to_string(),
+        ),
+    };
+    item(
+        items,
+        format!("scripts[{index}]"),
+        format!(
+            "脚本 {}",
+            if script.id.is_empty() {
+                "(无 id)"
+            } else {
+                &script.id
+            }
+        ),
+        status,
+        message,
+    );
+}
+
+fn report_predicate_definition(
+    items: &mut Vec<ImportItemReport>,
+    index: usize,
+    predicate: &crate::model::Predicate,
+) {
+    let empty = predicate.script.trim().is_empty();
+    item(
+        items,
+        format!("predicates[{index}]"),
+        format!(
+            "条件脚本 {}",
+            if predicate.id.is_empty() {
+                "(无 id)"
+            } else {
+                &predicate.id
+            }
+        ),
+        if empty {
+            ImportStatus::Unsupported
+        } else {
+            ImportStatus::Supported
+        },
+        if empty {
+            "条件脚本内容为空，运行时不会触发匹配"
+        } else {
+            "JS 条件匹配器已接入，定义可导入（通过 Node.js / Deno 执行）"
+        },
+    );
+}
+
 fn collect_native_report(
     config: &ConfigFile,
     issues: Vec<ValidationIssue>,
@@ -310,6 +432,7 @@ fn collect_native_report(
                 &format!("shortcuts.{shortcut}.rules[{index}]"),
                 rule,
                 false,
+                section.mode,
             );
         }
     }
@@ -357,35 +480,28 @@ fn collect_native_report(
         );
     }
     for (index, script) in config.scripts.iter().enumerate() {
-        item(
-            items,
-            format!("scripts[{index}]"),
-            format!(
-                "脚本 {}",
-                if script.id.is_empty() {
-                    "(无 id)"
-                } else {
-                    &script.id
-                }
-            ),
-            ImportStatus::Unsupported,
-            "脚本运行时尚未实现，定义已保留",
-        );
+        report_script_definition(items, index, script);
     }
     for (index, predicate) in config.predicates.iter().enumerate() {
+        report_predicate_definition(items, index, predicate);
+    }
+    for (index, group) in config.action_groups.iter().enumerate() {
         item(
             items,
-            format!("predicates[{index}]"),
+            format!("actionGroups[{index}]"),
             format!(
-                "条件脚本 {}",
-                if predicate.id.is_empty() {
-                    "(无 id)"
+                "动作组 {}",
+                if group.name.is_empty() {
+                    "(未命名)"
                 } else {
-                    &predicate.id
+                    &group.name
                 }
             ),
-            ImportStatus::Unsupported,
-            "JS 条件匹配器尚未接入，定义已保留",
+            ImportStatus::Supported,
+            format!(
+                "定义保留（{} 个动作），可在工具栏模式规则中引用",
+                group.actions.len()
+            ),
         );
     }
     for (index, model) in config.models.iter().enumerate() {
@@ -511,6 +627,7 @@ fn parse_shortcuts(
                 &format!("shortcuts.{name}.rules[{index}]"),
                 rule,
                 converted,
+                section.mode,
             );
         }
         config.shortcuts.insert(name, section);
@@ -601,20 +718,7 @@ fn map_legacy_settings(
                 config.scripts = serde_json::from_value(value.clone())
                     .map_err(|e| format!("旧版 scripts 无法解析：{e}"))?;
                 for (i, script) in config.scripts.iter().enumerate() {
-                    item(
-                        items,
-                        format!("scripts[{i}]"),
-                        format!(
-                            "脚本 {}",
-                            if script.id.is_empty() {
-                                "(无 id)"
-                            } else {
-                                &script.id
-                            }
-                        ),
-                        ImportStatus::Unsupported,
-                        "脚本运行时尚未实现，定义已保留",
-                    );
+                    report_script_definition(items, i, script);
                 }
             }
             "regexps" => {
@@ -641,20 +745,7 @@ fn map_legacy_settings(
                 config.predicates = serde_json::from_value(value.clone())
                     .map_err(|e| format!("旧版 predicates 无法解析：{e}"))?;
                 for (i, predicate) in config.predicates.iter().enumerate() {
-                    item(
-                        items,
-                        format!("predicates[{i}]"),
-                        format!(
-                            "条件脚本 {}",
-                            if predicate.id.is_empty() {
-                                "(无 id)"
-                            } else {
-                                &predicate.id
-                            }
-                        ),
-                        ImportStatus::Unsupported,
-                        "JS 条件匹配器尚未接入，定义已保留",
-                    );
+                    report_predicate_definition(items, i, predicate);
                 }
             }
             "models" => {
@@ -744,14 +835,22 @@ fn map_legacy_settings(
             "autoStart" => {
                 if let Some(v) = value.as_bool() {
                     config.settings.auto_start = v;
+                    item(
+                        items,
+                        "settings.autoStart",
+                        "开机自启动",
+                        ImportStatus::Supported,
+                        "已导入（保存配置时写入系统自启动项）",
+                    );
+                } else {
+                    item(
+                        items,
+                        "settings.autoStart",
+                        "开机自启动",
+                        ImportStatus::Converted,
+                        "非布尔值已忽略，保持默认",
+                    );
                 }
-                item(
-                    items,
-                    "settings.autoStart",
-                    "开机自启动",
-                    ImportStatus::Unsupported,
-                    "自启动安装尚未实现，值已保留",
-                );
             }
             "forceGetSelection" => {
                 if let Some(v) = value.as_bool() {
@@ -1677,6 +1776,7 @@ pub fn definition_kind_hint(value: &Value) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::OutputMode;
 
     fn legacy_export() -> String {
         serde_json::json!({
@@ -1760,7 +1860,7 @@ mod tests {
         );
         let (_, converted, unsupported) = report.counts();
         assert!(converted >= 4, "converted={converted}");
-        assert!(unsupported >= 6, "unsupported={unsupported}");
+        assert_eq!(unsupported, 4, "unsupported={unsupported}");
 
         let cfg = &report.config;
         assert_eq!(cfg.schema_version, 1);
@@ -1817,25 +1917,19 @@ mod tests {
         );
         assert_eq!(
             find("shortcuts.MouseClick+MouseMove.rules[2]").status,
-            ImportStatus::Unsupported
+            ImportStatus::Converted
         );
         assert!(find("shortcuts.MouseClick+MouseMove.rules[2]")
             .message
             .contains("已转换旧版语言代码"));
-        assert!(find("shortcuts.MouseClick+MouseMove.rules[2]")
-            .message
-            .contains("自然语言"));
         assert_eq!(
             find("shortcuts.MouseClick+MouseMove.rules[3]").status,
-            ImportStatus::Unsupported
+            ImportStatus::Supported
         );
         assert_eq!(
             find("shortcuts.MouseClick+MouseMove.rules[4]").status,
-            ImportStatus::Unsupported
+            ImportStatus::Supported
         );
-        assert!(find("shortcuts.MouseClick+MouseMove.rules[3]")
-            .message
-            .contains("脚本"));
         assert_eq!(
             find("settings.blacklist[1]").status,
             ImportStatus::Unsupported
@@ -1861,7 +1955,9 @@ mod tests {
             find("settings.openaiApiKey").status,
             ImportStatus::Converted
         );
-        assert_eq!(find("scripts[0]").status, ImportStatus::Unsupported);
+        assert_eq!(find("scripts[0]").status, ImportStatus::Supported);
+        assert_eq!(find("predicates[0]").status, ImportStatus::Supported);
+        assert_eq!(find("models[0]").status, ImportStatus::Unsupported);
         assert_eq!(find("prompts[0]").status, ImportStatus::Supported);
         assert_eq!(find("searchers[0]").status, ImportStatus::Supported);
         assert!(find("searchers[0]").message.contains("edge"));
@@ -1961,6 +2057,103 @@ mod tests {
         assert_eq!(bad.status, ImportStatus::Unsupported);
         assert!(bad.message.contains("自然语言") || bad.message.contains("剪切"));
         assert!(report.applicable);
+    }
+
+    #[test]
+    fn native_import_matches_implemented_runtime_capabilities() {
+        let json = serde_json::json!({
+            "schemaVersion": 1,
+            "scripts": [
+                {"id": "text-statistics", "lang": "javascript", "script": "function process(d){ return String(d.selection.length) }"},
+                {"id": "no-lang", "script": "return 1"}
+            ],
+            "predicates": [
+                {"id": "is-upper", "script": "return selection === selection.toUpperCase()"},
+                {"id": "empty-pred", "script": "   "}
+            ],
+            "actionGroups": [
+                {"id": "g1", "name": "排版", "actions": [{"action": "trim"}]}
+            ],
+            "shortcuts": {
+                "MouseClick": {
+                    "mode": "toolbar",
+                    "rules": [
+                        {"id": "r-script", "action": "script-text-statistics", "case": "", "outputMode": "replace"},
+                        {"id": "r-popup-script", "action": "script-text-statistics", "case": "", "outputMode": "popup"},
+                        {"id": "r-paste", "action": "paste", "case": ""},
+                        {"id": "r-pred", "action": "copy", "case": "predicate-is-upper"},
+                        {"id": "r-zh", "action": "copy", "case": "zh"},
+                        {"id": "r-prog", "action": "copy", "case": PROGRAMMING_CASES[0]},
+                        {"id": "r-loc", "action": "extension-editor-jump", "case": "editor_jump_location"},
+                        {"id": "r-group", "action": "group-g1", "case": ""}
+                    ]
+                },
+                "MouseClick+MouseMove": {
+                    "mode": "quiet",
+                    "rules": [
+                        {"id": "q-group", "action": "group-g1", "case": ""}
+                    ]
+                }
+            }
+        });
+        let report = import_detailed(&json.to_string()).unwrap();
+        let find = |path: &str| report.items.iter().find(|i| i.path == path).unwrap();
+
+        assert_eq!(find("scripts[0]").status, ImportStatus::Supported);
+        assert_eq!(find("scripts[1]").status, ImportStatus::Unsupported);
+        let with_default = serde_json::from_str::<crate::model::Script>(
+            r#"{"id":"stats","lang":"javascript","script":"function process(d){return '1'}"}"#,
+        );
+        assert!(with_default.is_ok());
+        let mut popup_script: crate::model::Script = with_default.unwrap();
+        assert_eq!(popup_script.output_mode, None);
+        popup_script.output_mode = Some(OutputMode::Popup);
+        let mut items = Vec::new();
+        report_script_definition(&mut items, 9, &popup_script);
+        assert_eq!(items[0].status, ImportStatus::Supported);
+        assert!(items[0].message.contains("默认输出：弹窗"), "{}", items[0].message);
+        assert_eq!(find("predicates[0]").status, ImportStatus::Supported);
+        assert_eq!(find("predicates[1]").status, ImportStatus::Unsupported);
+        assert_eq!(find("actionGroups[0]").status, ImportStatus::Supported);
+
+        let r = |i: usize| find(&format!("shortcuts.MouseClick.rules[{i}]")).status;
+        assert_eq!(r(0), ImportStatus::Supported, "脚本+替换选区");
+        assert_eq!(r(1), ImportStatus::Supported, "脚本+弹窗输出走通用结果弹窗");
+        assert_eq!(r(2), ImportStatus::Supported, "paste");
+        assert_eq!(r(3), ImportStatus::Supported, "条件脚本匹配");
+        assert_eq!(r(4), ImportStatus::Supported, "自然语言匹配");
+        assert_eq!(r(5), ImportStatus::Supported, "编程语言匹配");
+        assert_eq!(r(6), ImportStatus::Supported, "编辑器跳转（工具栏）");
+        assert_eq!(r(7), ImportStatus::Supported, "动作组（工具栏）");
+        assert_eq!(
+            find("shortcuts.MouseClick+MouseMove.rules[0]").status,
+            ImportStatus::Unsupported,
+            "动作组在静默模式下不执行"
+        );
+        assert!(report.applicable, "issues={:?}", report.issues);
+
+        // Dangling script/model references are marked Unsupported and block application.
+        let dangling = import_detailed(
+            &serde_json::json!({
+                "schemaVersion": 1,
+                "models": [{"id": "m1", "threshold": 0.5}],
+                "shortcuts": {
+                    "MouseClick": {
+                        "mode": "toolbar",
+                        "rules": [
+                            {"id": "r-missing-script", "action": "script-ghost", "case": ""},
+                            {"id": "r-model", "action": "copy", "case": "model-m1"}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(dangling.items[0].status, ImportStatus::Unsupported);
+        assert_eq!(dangling.items[1].status, ImportStatus::Unsupported);
+        assert!(dangling.items[1].message.contains("自定义模型匹配器"));
+        assert!(!dangling.applicable);
     }
 
     #[test]

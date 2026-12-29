@@ -132,6 +132,26 @@ pub fn decide_output(rule: &Rule, result: &str) -> OutputDecision {
     }
 }
 
+/// Script output decision: when the rule leaves both `outputMode` and
+/// `clipboard` unset ("follow action"), fall back to the script's own default
+/// output settings (`Script.output_mode` / `Script.clipboard`).
+/// 维护标记：改动此默认解析逻辑时，请同步 `settings_model.rs` 的
+/// `script_action_default_hint`（规则按钮「跟随动作（…）」提示文案）。
+pub fn decide_script_output(
+    rule: &Rule,
+    script: &crate::model::Script,
+    result: &str,
+) -> OutputDecision {
+    if rule.output_mode.is_none() && rule.clipboard.is_none() {
+        let mut effective = rule.clone();
+        effective.output_mode = script.output_mode;
+        effective.clipboard = script.clipboard;
+        decide_output(&effective, result)
+    } else {
+        decide_output(rule, result)
+    }
+}
+
 /// Insert a history record at the front and cap the list.
 /// A non-positive cap stores nothing, mirroring `slice(0, 0)`.
 pub fn push_history(entries: &mut Vec<Entry>, entry: Entry, cap: i64) {
@@ -770,6 +790,76 @@ mod tests {
             OutputDecision::Popup {
                 copy_on_popup: false
             }
+        );
+    }
+
+    #[test]
+    fn script_default_output_applies_only_when_rule_follows_action() {
+        use crate::model::{OutputMode, Script};
+        let script = Script {
+            id: "stats".into(),
+            output_mode: Some(OutputMode::Popup),
+            ..Default::default()
+        };
+        let rule = Rule {
+            action: "script-stats".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_script_output(&rule, &script, "r"),
+            OutputDecision::Popup {
+                copy_on_popup: false
+            }
+        );
+
+        let copy_popup = Script {
+            clipboard: Some(true),
+            ..script.clone()
+        };
+        assert_eq!(
+            decide_script_output(&rule, &copy_popup, "r"),
+            OutputDecision::Popup {
+                copy_on_popup: true
+            }
+        );
+
+        // Rule-level explicit settings override the script default.
+        let rule_replace = Rule {
+            output_mode: Some(OutputMode::Replace),
+            ..rule.clone()
+        };
+        assert_eq!(
+            decide_script_output(&rule_replace, &script, "r"),
+            OutputDecision::Replace {
+                text: "r".into(),
+                clipboard: false
+            }
+        );
+        let rule_copy = Rule {
+            clipboard: Some(true),
+            ..rule.clone()
+        };
+        assert_eq!(
+            decide_script_output(&rule_copy, &script, "r"),
+            OutputDecision::Copy { text: "r".into() }
+        );
+
+        // Silent and explicit Copy defaults on the script itself.
+        let silent = Script {
+            output_mode: None,
+            clipboard: Some(false),
+            ..script.clone()
+        };
+        assert_eq!(decide_script_output(&rule, &silent, "r"), OutputDecision::None);
+
+        // Preview still takes precedence.
+        let preview = Rule {
+            preview: Some(true),
+            ..rule.clone()
+        };
+        assert_eq!(
+            decide_script_output(&preview, &script, "r"),
+            OutputDecision::Preview("r".into())
         );
     }
 
