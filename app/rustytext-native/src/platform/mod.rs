@@ -443,10 +443,62 @@ pub enum AppActivationError {
     FocusFailed,
 }
 
+fn activate_electron_tray(target: &str) -> std::result::Result<Option<u32>, AppActivationError> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, FindWindowExW, PostMessageW, WM_APP, WM_LBUTTONDOWN,
+    };
+
+    // Electron uses WM_APP + 1 for its tray callbacks. Verify that the icon
+    // is registered with the shell and belongs to the configured executable.
+    let mut previous = None;
+    let mut icon = None;
+    while let Ok(host) = unsafe {
+        FindWindowExW(None, previous, w!("Electron_NotifyIconHostWindow"), PCWSTR::null())
+    } {
+        previous = Some(host);
+        if !app_id_for_window(host.0 as isize).is_some_and(|path| path.to_lowercase() == target) {
+            continue;
+        }
+        // Most apps create one tray icon. Search the first few allocated IDs
+        // and leave applications with multiple matches to the user.
+        let mut identifier = NOTIFYICONIDENTIFIER {
+            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: host,
+            ..Default::default()
+        };
+        for id in 1..=32 {
+            identifier.uID = id;
+            if unsafe { Shell_NotifyIconGetRect(&identifier) }.is_ok() {
+                if icon.replace((host, id)).is_some() {
+                    return Err(AppActivationError::AmbiguousHiddenWindows);
+                }
+            }
+        }
+    }
+    let Some((host, id)) = icon else {
+        return Ok(None);
+    };
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(host, Some(&mut pid)) };
+    if pid == 0 {
+        return Err(AppActivationError::WindowNotFound);
+    }
+    unsafe {
+        let _ = AllowSetForegroundWindow(pid);
+        PostMessageW(Some(host), WM_APP + 1, WPARAM(id as usize), LPARAM(WM_LBUTTONDOWN as isize))
+            .map_err(|_| AppActivationError::FocusFailed)?;
+    }
+    Ok(Some(pid))
+}
+
 /// Finds a regular window from the configured executable, including a main
 /// window the application has hidden in the notification area.
 pub fn activate_app(target: &str) -> std::result::Result<(), AppActivationError> {
     use std::path::Path;
+    use std::time::Duration;
     use windows::core::BOOL;
     use windows::Win32::Foundation::LPARAM;
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -459,14 +511,28 @@ pub fn activate_app(target: &str) -> std::result::Result<(), AppActivationError>
 
     struct Search {
         target: String,
+        visible_only_pid: Option<u32>,
         visible: Option<HWND>,
         hidden: Option<HWND>,
         multiple_hidden: bool,
     }
 
+    impl Search {
+        fn enumerate(&mut self) {
+            let _ = unsafe { EnumWindows(Some(visit), LPARAM((self as *mut Self) as isize)) };
+        }
+    }
+
     unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
         let search = unsafe { &mut *(data.0 as *mut Search) };
         let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+        if let Some(target_pid) = search.visible_only_pid {
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            if !visible || pid != target_pid {
+                return true.into();
+            }
+        }
         let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
         if ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0
             || unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok()
@@ -502,8 +568,9 @@ pub fn activate_app(target: &str) -> std::result::Result<(), AppActivationError>
             )
         };
         if cloaked != 0
-            || !app_id_for_window(hwnd.0 as isize)
-                .is_some_and(|path| path.to_lowercase() == search.target)
+            || (search.visible_only_pid.is_none()
+                && !app_id_for_window(hwnd.0 as isize)
+                    .is_some_and(|path| path.to_lowercase() == search.target))
         {
             return true.into();
         }
@@ -535,18 +602,36 @@ pub fn activate_app(target: &str) -> std::result::Result<(), AppActivationError>
     let path = std::fs::canonicalize(path).map_err(|_| AppActivationError::WindowNotFound)?;
     let mut search = Search {
         target: path.to_string_lossy().trim_start_matches(r"\\?\").to_lowercase(),
+        visible_only_pid: None,
         visible: None,
         hidden: None,
         multiple_hidden: false,
     };
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM((&mut search as *mut Search) as isize)) };
-    if search.visible.is_none() && search.multiple_hidden {
-        return Err(AppActivationError::AmbiguousHiddenWindows);
-    }
-    let target = search.visible.or(search.hidden).ok_or(AppActivationError::WindowNotFound)?;
-    if search.visible.is_none() {
-        let _ = unsafe { ShowWindowAsync(target, SW_SHOW) };
-    }
+    search.enumerate();
+    let target = if let Some(window) = search.visible {
+        window
+    } else if let Some(pid) = activate_electron_tray(&search.target)? {
+        // Let the application restore its own window and input state.
+        search.visible_only_pid = Some(pid);
+        let deadline = Instant::now() + Duration::from_millis(800);
+        loop {
+            search.enumerate();
+            if let Some(window) = search.visible {
+                break window;
+            }
+            if Instant::now() >= deadline {
+                return Err(AppActivationError::FocusFailed);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    } else {
+        if search.multiple_hidden {
+            return Err(AppActivationError::AmbiguousHiddenWindows);
+        }
+        let window = search.hidden.ok_or(AppActivationError::WindowNotFound)?;
+        let _ = unsafe { ShowWindowAsync(window, SW_SHOW) };
+        window
+    };
     if focus_window(target.0 as isize)
         && unsafe { IsWindowVisible(target).as_bool() && IsWindowEnabled(target).as_bool() }
     {

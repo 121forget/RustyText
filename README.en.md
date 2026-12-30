@@ -31,6 +31,10 @@ RustyText is a native Windows text-selection toolbar rewritten and extended from
 
 ## Recent Updates
 
+### v0.6.1
+
+- **Application jump actions** now automatically switch to an existing window or reopen the app from the system tray. If no usable window is found, RustyText launches the app. Existing actions use this behavior automatically.
+
 ### v0.6.0
 
 - **Application jump actions** — Configure a separate app-jump action, choose an installed app, set launch arguments and a working directory, or activate an already-running window. Launch arguments support selected text and clipboard tokens, and each app action can set its own default output mode.
@@ -122,7 +126,7 @@ Ask questions about selected text, paragraphs, or code. The result window stream
 
 ## Installation
 
-Download the latest `RustyText-0.6.0-setup.exe` from [Releases](https://github.com/121forget/RustyText/releases) and run the installer. You can launch RustyText directly from the final installer page.
+Download the latest `RustyText-0.6.1-setup.exe` from [Releases](https://github.com/121forget/RustyText/releases) and run the installer. You can launch RustyText directly from the final installer page.
 
 ## Relationship with TextGO
 

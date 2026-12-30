@@ -541,10 +541,6 @@ pub fn execute_rule_action_with(
     }
     let is_prompt = action.starts_with(PROMPT_MARK);
     let is_script = action.starts_with(SCRIPT_MARK);
-    let app_needs_clipboard = action
-        .strip_prefix(APP_MARK)
-        .and_then(|id| config.apps.iter().find(|app| app.id == id))
-        .is_some_and(|app| !app.existing_window_only && app.args_template.contains("{{clipboard}}"));
     let wants_history = rule.history == Some(true);
     let searcher_needs_clipboard = action
         .strip_prefix(SEARCHER_MARK)
@@ -552,7 +548,7 @@ pub fn execute_rule_action_with(
         .is_some_and(|searcher| searcher.url.contains("{{clipboard}}"));
     // Reference `execute` reads the clipboard once per action and stores it in
     // the Entry; scripts/prompts always need it, as do history entries.
-    let clipboard = if is_prompt || is_script || wants_history || searcher_needs_clipboard || app_needs_clipboard {
+    let clipboard = if is_prompt || is_script || wants_history || searcher_needs_clipboard {
         ops.get_clipboard_text()
     } else {
         String::new()
@@ -688,35 +684,34 @@ pub fn execute_rule_action_with(
         {
             return Err(ActionError::app_path_missing());
         }
+        use platform::AppActivationError;
         let args;
-        let output = if app.existing_window_only {
-            ops.activate_app(target).map_err(|error| match error {
-                platform::AppActivationError::WindowNotFound => ActionError {
-                    code: "app_window_not_found",
-                    message: "找不到目标应用的窗口，请确认应用已打开且路径正确",
-                },
-                platform::AppActivationError::AmbiguousHiddenWindows => ActionError {
-                    code: "app_window_ambiguous",
-                    message: "无法确定目标窗口，请先从系统托盘打开应用",
-                },
-                platform::AppActivationError::FocusFailed => ActionError {
+        let output = match ops.activate_app(target) {
+            Ok(()) => selection,
+            Err(AppActivationError::WindowNotFound | AppActivationError::AmbiguousHiddenWindows) => {
+                let clipboard = if !wants_history && app.args_template.contains("{{clipboard}}") {
+                    ops.get_clipboard_text()
+                } else {
+                    clipboard
+                };
+                (args, _) = plan_app_jump(app, selection, &clipboard);
+                ops.launch_app(
+                    target,
+                    (!args.is_empty()).then_some(args.as_str()),
+                    app.working_dir.as_deref(),
+                )
+                .map_err(|_| ActionError::app_launch_failed())?;
+                if app.args_template.is_empty() {
+                    selection
+                } else {
+                    &args
+                }
+            }
+            Err(AppActivationError::FocusFailed) => {
+                return Err(ActionError {
                     code: "app_window_focus_failed",
-                    message: "已找到目标窗口，但无法切换到前台",
-                },
-            })?;
-            selection
-        } else {
-            (args, _) = plan_app_jump(app, selection, &clipboard);
-            ops.launch_app(
-                target,
-                (!args.is_empty()).then_some(args.as_str()),
-                app.working_dir.as_deref(),
-            )
-            .map_err(|_| ActionError::app_launch_failed())?;
-            if app.args_template.is_empty() {
-                selection
-            } else {
-                &args
+                    message: "已找到目标应用，但无法唤起到前台",
+                });
             }
         };
         if wants_history {
@@ -1324,12 +1319,16 @@ mod tests {
             action: "app-demo".into(),
             ..Default::default()
         };
-        let mut ops = MockOps::default();
+        let mut ops = MockOps {
+            activation_error: Some(platform::AppActivationError::WindowNotFound),
+            ..Default::default()
+        };
         let run = |ops: &mut MockOps, config: &ConfigFile| {
             execute_rule_action_with(&rule, "原始文本", config, ops, &ActionServices::default())
         };
         let report = run(&mut ops, &config).unwrap();
         assert_eq!(report.popup_text.as_deref(), Some("原始文本"));
+        assert_eq!(ops.activated, ["example:open"]);
         assert_eq!(ops.written, ["--query 原始文本"]);
         assert_eq!(ops.launched[0].1.as_deref(), Some("--query 原始文本"));
 
@@ -1360,22 +1359,57 @@ mod tests {
         assert!(report.popup_text.is_none());
         assert!(!report.copied);
         assert_eq!(ops.written.len(), 2);
+    }
 
-        config.apps[0].output_mode = None;
-        config.apps[0].existing_window_only = true;
-        config.apps[0].args_template = "--query {{clipboard}}".into();
+    #[test]
+    fn app_jump_automatically_reuses_or_launches_even_with_legacy_config() {
+        let mut config = ConfigFile::default();
+        config.apps.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "demo",
+                "target": "example:open",
+                "existingWindowOnly": true,
+                "argsTemplate": "--query {{selection}} --input {{clipboard}}"
+            }))
+            .unwrap(),
+        );
+        let rule = Rule {
+            action: "app-demo".into(),
+            ..Default::default()
+        };
+        let run = |ops: &mut MockOps| {
+            execute_rule_action_with(&rule, "原始文本", &config, ops, &ActionServices::default())
+        };
         let mut ops = MockOps::default();
-        let report = run(&mut ops, &config).unwrap();
+        let report = run(&mut ops).unwrap();
         assert_eq!(ops.activated, ["example:open"]);
         assert!(ops.launched.is_empty());
         assert_eq!(ops.clipboard_reads, 0);
         assert_eq!(report.popup_text.as_deref(), Some("原始文本"));
         assert_eq!(ops.written, ["原始文本"]);
 
-        ops.activation_error = Some(platform::AppActivationError::WindowNotFound);
-        assert_eq!(run(&mut ops, &config).unwrap_err().code, "app_window_not_found");
+        ops.activation_error = Some(platform::AppActivationError::FocusFailed);
+        assert_eq!(run(&mut ops).unwrap_err().code, "app_window_focus_failed");
         assert!(ops.launched.is_empty());
-        assert_eq!(ops.written, ["原始文本"]);
+
+        for error in [
+            platform::AppActivationError::WindowNotFound,
+            platform::AppActivationError::AmbiguousHiddenWindows,
+        ] {
+            let mut ops = MockOps {
+                activation_error: Some(error),
+                clipboard: "剪贴板内容".into(),
+                ..Default::default()
+            };
+            let report = run(&mut ops).unwrap();
+            assert_eq!(
+                ops.launched,
+                [("example:open".into(), Some("--query 原始文本 --input 剪贴板内容".into()))],
+            );
+            assert_eq!(ops.clipboard_reads, 1);
+            assert_eq!(report.popup_text.as_deref(), Some("原始文本"));
+            assert_eq!(ops.written, ["--query 原始文本 --input 剪贴板内容"]);
+        }
     }
 
     fn base_config(mode: ExecutionMode, rules: Vec<Rule>) -> ConfigFile {
