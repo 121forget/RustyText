@@ -257,6 +257,97 @@ pub fn open_target(target: &str) -> bool {
     }
 }
 
+/// Launches an executable with a parsed argument vector, or delegates URI and
+/// shell targets to the Windows shell. This keeps executable arguments out of
+/// `cmd.exe`, so selection text cannot become shell syntax.
+pub fn launch_app(
+    target: &str,
+    args: Option<&str>,
+    work_dir: Option<&str>,
+) -> std::result::Result<(), String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err("empty_target".into());
+    }
+    if target.starts_with("shell:") || (!std::path::Path::new(target).is_file()
+        && std::path::Path::new(target).extension().is_none())
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let file: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+        let params = args.unwrap_or("").trim();
+        let params_wide: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
+        let directory = work_dir.unwrap_or("").trim();
+        let directory_wide: Vec<u16> = directory.encode_utf16().chain(std::iter::once(0)).collect();
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                if params.is_empty() { std::ptr::null() } else { params_wide.as_ptr() },
+                if directory.is_empty() { std::ptr::null() } else { directory_wide.as_ptr() },
+                SW_SHOWNORMAL,
+            )
+        };
+        return ((result as isize) > 32)
+            .then_some(())
+            .ok_or_else(|| "shell_execute_failed".into());
+    }
+
+    let mut command = std::process::Command::new(target);
+    if let Some(args) = args.filter(|args| !args.trim().is_empty()) {
+        command.args(parse_windows_args(args));
+    }
+    if let Some(dir) = work_dir.filter(|dir| !dir.trim().is_empty()) {
+        command.current_dir(dir);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command.spawn().map(|_| ()).map_err(|_| "spawn_failed".into())
+}
+
+fn parse_windows_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut backslashes = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                current.extend(std::iter::repeat_n('\\', backslashes / 2));
+                if backslashes % 2 == 1 {
+                    current.push('"');
+                } else {
+                    quoted = !quoted;
+                }
+                backslashes = 0;
+            }
+            c if c.is_whitespace() && !quoted => {
+                current.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+                if !current.is_empty() {
+                    args.push(std::mem::take(&mut current));
+                }
+            }
+            c => {
+                current.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+                current.push(c);
+            }
+        }
+    }
+    current.extend(std::iter::repeat_n('\\', backslashes));
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
+}
+
 /// Opens a URL in a specific browser, falling back to the system default when
 /// `browser` is empty.
 pub fn open_target_in_browser(
@@ -312,8 +403,8 @@ pub fn window_belongs_to_current_process(window: isize) -> bool {
 
 /// Activates `hwnd` and waits until Windows confirms it owns the foreground.
 /// The result popup calls this before synthesizing Ctrl+V so the paste lands
-/// in the application that originally owned the selection. Retries for up to
-/// 500 ms because foreground activation can be briefly deferred.
+/// in the selected destination window. Retries for up to 500 ms because
+/// foreground activation can be briefly deferred.
 pub fn focus_window(hwnd: isize) -> bool {
     use std::time::{Duration, Instant};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -342,6 +433,126 @@ pub fn focus_window(hwnd: isize) -> bool {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppActivationError {
+    WindowNotFound,
+    AmbiguousHiddenWindows,
+    FocusFailed,
+}
+
+/// Finds a regular window from the configured executable, including a main
+/// window the application has hidden in the notification area.
+pub fn activate_app(target: &str) -> std::result::Result<(), AppActivationError> {
+    use std::path::Path;
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetLastActivePopup, GetWindow, GetWindowLongW, GetWindowPlacement,
+        GetWindowTextLengthW, IsWindowVisible, ShowWindowAsync, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+        SW_SHOW, WINDOWPLACEMENT, WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+
+    struct Search {
+        target: String,
+        visible: Option<HWND>,
+        hidden: Option<HWND>,
+        multiple_hidden: bool,
+    }
+
+    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(data.0 as *mut Search) };
+        let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        if ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0
+            || unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok()
+            || unsafe { GetWindowTextLengthW(hwnd) } == 0
+        {
+            return true.into();
+        }
+
+        if !visible {
+            let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+            let mut placement = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if style & WS_CAPTION.0 != WS_CAPTION.0
+                || unsafe { GetWindowPlacement(hwnd, &mut placement) }.is_err()
+            {
+                return true.into();
+            }
+            let rect = placement.rcNormalPosition;
+            if rect.right - rect.left < 160 || rect.bottom - rect.top < 100 {
+                return true.into();
+            }
+        }
+
+        let mut cloaked = 0u32;
+        let _ = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of_val(&cloaked) as u32,
+            )
+        };
+        if cloaked != 0
+            || !app_id_for_window(hwnd.0 as isize)
+                .is_some_and(|path| path.to_lowercase() == search.target)
+        {
+            return true.into();
+        }
+
+        if visible {
+            if unsafe { IsWindowEnabled(hwnd).as_bool() } {
+                search.visible = Some(hwnd);
+                return false.into();
+            }
+            // A modal dialog may own input while the main window is disabled.
+            let popup = unsafe { GetLastActivePopup(hwnd) };
+            if popup != hwnd
+                && unsafe { IsWindowVisible(popup).as_bool() && IsWindowEnabled(popup).as_bool() }
+            {
+                search.visible = Some(popup);
+                return false.into();
+            }
+        } else if unsafe { IsWindowEnabled(hwnd).as_bool() } {
+            if search.hidden.is_some() {
+                search.multiple_hidden = true;
+            } else {
+                search.hidden = Some(hwnd);
+            }
+        }
+        true.into()
+    }
+
+    let path = Path::new(target);
+    let path = std::fs::canonicalize(path).map_err(|_| AppActivationError::WindowNotFound)?;
+    let mut search = Search {
+        target: path.to_string_lossy().trim_start_matches(r"\\?\").to_lowercase(),
+        visible: None,
+        hidden: None,
+        multiple_hidden: false,
+    };
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM((&mut search as *mut Search) as isize)) };
+    if search.visible.is_none() && search.multiple_hidden {
+        return Err(AppActivationError::AmbiguousHiddenWindows);
+    }
+    let target = search.visible.or(search.hidden).ok_or(AppActivationError::WindowNotFound)?;
+    if search.visible.is_none() {
+        let _ = unsafe { ShowWindowAsync(target, SW_SHOW) };
+    }
+    if focus_window(target.0 as isize)
+        && unsafe { IsWindowVisible(target).as_bool() && IsWindowEnabled(target).as_bool() }
+    {
+        Ok(())
+    } else {
+        Err(AppActivationError::FocusFailed)
     }
 }
 

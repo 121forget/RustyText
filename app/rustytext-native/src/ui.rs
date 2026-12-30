@@ -29,7 +29,7 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable, Theme, ThemeMode};
+use gpui_kit::component::{Disableable, Theme, ThemeMode, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -54,11 +54,11 @@ use rustytext_core::model::{
 
 use settings_model::{
     action_choices, action_display, add_model, add_predicate, add_prompt, add_provider, add_regexp,
-    add_rule, add_script, add_searcher, add_shortcut, apply_field, case_choices, case_display,
+    add_app_jump, add_rule, add_script, add_searcher, add_shortcut, apply_field, case_choices, case_display,
     cycle_mode, cycle_rule_display, cycle_rule_output, cycle_script_lang, field_label, field_specs,
     format_issues, issue_for_field, keyboard_shortcut_from_capture, mouse_shortcut_label,
     move_model, move_predicate, move_prompt, move_provider, move_regexp, move_rule, move_script,
-    move_searcher, prepare_for_save, remove_model, remove_predicate, remove_prompt,
+    move_app_jump, move_searcher, prepare_for_save, remove_app_jump, remove_model, remove_predicate, remove_prompt,
     remove_provider, remove_regexp, remove_rule, remove_script, remove_searcher, remove_shortcut,
     rule_flag_label, script_lang_label, toggle_rule_flag, validate_draft, Choice, Tab,
     ACTION_HINTS, CASE_HINTS, MOUSE_SHORTCUTS,
@@ -77,6 +77,7 @@ pub struct SettingsInit {
     pub history: Option<Arc<crate::history::HistoryHandle>>,
 }
 
+const CONTACT_QQ_GROUP: &str = "1139667225";
 const WINDOW_WIDTH: f32 = 900.0;
 const WINDOW_HEIGHT: f32 = 560.0;
 /// Left navigation column, mirroring the reference layout (13rem sidebar).
@@ -89,6 +90,16 @@ fn brand_icon() -> Arc<Image> {
         Arc::new(Image::from_bytes(
             ImageFormat::Ico,
             include_bytes!("../assets/app.ico").to_vec(),
+        ))
+    }))
+}
+
+fn contact_qr_image() -> Arc<Image> {
+    static IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
+    Arc::clone(IMAGE.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Jpeg,
+            include_bytes!("../assets/qq-group-qr.jpg").to_vec(),
         ))
     }))
 }
@@ -131,7 +142,7 @@ fn icon_source_element(
 /// not listed here; it is reached by clicking the app name header.
 const NAV_GROUPS: [(&str, &[Tab]); 3] = [
     ("自定义识别", &[Tab::Models, Tab::Regexps, Tab::Predicates]),
-    ("自定义动作", &[Tab::Prompts, Tab::Scripts, Tab::Searchers]),
+    ("自定义动作", &[Tab::Prompts, Tab::Scripts, Tab::Searchers, Tab::Apps]),
     (
         "设置",
         &[Tab::General, Tab::Toolbar, Tab::Extensions, Tab::Services],
@@ -164,6 +175,28 @@ impl Banner {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum IconTarget {
+    Rule {
+        shortcut: String,
+        index: usize,
+    },
+    GroupAction {
+        shortcut: String,
+        rule_index: usize,
+        group_id: String,
+        index: usize,
+    },
+}
+
+impl IconTarget {
+    fn shortcut(&self) -> &str {
+        match self {
+            Self::Rule { shortcut, .. } | Self::GroupAction { shortcut, .. } => shortcut,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ToggleTarget {
     Enabled,
@@ -179,6 +212,7 @@ enum ToggleTarget {
     ToolbarAutoHide,
     PopupLineWrapping,
     UnifiedCornerRadius,
+    AppJumpExistingWindow(usize),
 }
 
 struct SettingsView {
@@ -233,7 +267,7 @@ struct SettingsView {
     /// confirm/cancel buttons to restore a previous name.
     group_saved_names: HashMap<String, String>,
     /// Open inline icon picker for one rule: `(shortcut, rule index)`.
-    icon_picker: Option<(String, usize)>,
+    icon_picker: Option<IconTarget>,
     /// Shortcuts whose recognition and action section is collapsed in this window.
     collapsed_shortcut_rules: HashSet<String>,
     /// Rule rows whose advanced options are expanded: `(shortcut, rule index)`.
@@ -250,11 +284,15 @@ struct SettingsView {
     appearance_picker: Option<AppearancePicker>,
     /// Slider states for appearance settings, keyed by setting id.
     sliders: HashMap<&'static str, Entity<SliderState>>,
-    /// Installed applications discovered on demand for the blacklist picker.
+    /// Shared list for the blacklist and application jump pickers.
     installed_apps: Option<Vec<crate::installed_apps::InstalledApp>>,
+    installed_apps_loading: bool,
     installed_app_open: bool,
     installed_app_filter: Entity<InputState>,
     installed_app_page: usize,
+    app_jump_picker_open: bool,
+    app_jump_filter: Entity<InputState>,
+    app_jump_page: usize,
     extensions_available_open: bool,
     extensions_advanced_open: bool,
     extension_details_open: bool,
@@ -450,6 +488,11 @@ fn append_custom_items(target: &mut ConfigFile, tab: Tab, source: ConfigFile) ->
             target.searchers.extend(source.searchers);
             count
         }
+        Tab::Apps => {
+            let count = source.apps.len();
+            target.apps.extend(source.apps);
+            count
+        }
         _ => 0,
     }
 }
@@ -511,6 +554,15 @@ fn selected_custom_config(source: &ConfigFile, tab: Tab, selected: &HashSet<usiz
         Tab::Searchers => {
             out.searchers = source
                 .searchers
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| keep(*i))
+                .map(|(_, item)| item.clone())
+                .collect();
+        }
+        Tab::Apps => {
+            out.apps = source
+                .apps
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| keep(*i))
@@ -708,10 +760,15 @@ impl SettingsView {
             appearance_picker: None,
             sliders: HashMap::new(),
             installed_apps: None,
+            installed_apps_loading: false,
             installed_app_open: false,
             installed_app_filter: cx
                 .new(|cx| InputState::new(window, cx).placeholder("搜索应用名称")),
             installed_app_page: 0,
+            app_jump_picker_open: false,
+            app_jump_filter: cx
+                .new(|cx| InputState::new(window, cx).placeholder("搜索应用名称")),
+            app_jump_page: 0,
             extensions_available_open: true,
             extensions_advanced_open: false,
             extension_details_open: init.open_extensions,
@@ -861,6 +918,14 @@ impl SettingsView {
             cx.subscribe(&self.installed_app_filter, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.installed_app_page = 0;
+                    cx.notify();
+                }
+            }),
+        );
+        self.subs.push(
+            cx.subscribe(&self.app_jump_filter, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.app_jump_page = 0;
                     cx.notify();
                 }
             }),
@@ -1115,6 +1180,8 @@ impl SettingsView {
             .retain(|name| self.draft.shortcuts.contains_key(name));
         self.prompt_picker = None;
         self.searcher_browser_picker = None;
+        self.app_jump_picker_open = false;
+        self.icon_picker = None;
         self.build_inputs(window, cx);
         cx.notify();
     }
@@ -1175,6 +1242,11 @@ impl SettingsView {
             ToggleTarget::PopupLineWrapping => s.popup_line_wrapping = !s.popup_line_wrapping,
             ToggleTarget::UnifiedCornerRadius => {
                 s.use_unified_corner_radius = !s.use_unified_corner_radius;
+            }
+            ToggleTarget::AppJumpExistingWindow(index) => {
+                if let Some(app) = self.draft.apps.get_mut(index) {
+                    app.existing_window_only = !app.existing_window_only;
+                }
             }
         }
         self.issues.clear();
@@ -2094,8 +2166,7 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn pick_custom_action_icon(&mut self, name: &str, index: usize, cx: &mut Context<Self>) {
-        let name = name.to_string();
+    fn pick_custom_action_icon(&mut self, target: IconTarget, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -2124,11 +2195,9 @@ impl SettingsView {
                 }
             };
             let _ = view.update(cx, |this, cx| {
-                this.mutate_rule(&name, index, |rule| {
-                    rule.icon = Some(id);
-                });
-                this.icon_picker = None;
-                this.banner = Some(Banner::ok("已选择自定义图标；保存后应用到对应按钮"));
+                if this.set_action_icon(&target, id) {
+                    this.banner = Some(Banner::ok("已选择自定义图标；保存后应用到对应按钮"));
+                }
                 cx.notify();
             });
         })
@@ -2176,12 +2245,29 @@ impl SettingsView {
         .detach();
     }
 
-    fn toggle_installed_apps(&mut self, cx: &mut Context<Self>) {
-        if self.installed_apps.is_none() {
-            self.installed_apps = Some(crate::installed_apps::installed_apps());
+    fn load_installed_apps(&mut self, cx: &mut Context<Self>) {
+        if self.installed_apps.is_some() || self.installed_apps_loading {
+            return;
         }
+        self.installed_apps_loading = true;
+        let load = cx.background_spawn(async { crate::installed_apps::installed_apps() });
+        cx.spawn(async move |view, cx| {
+            let apps = load.await;
+            let _ = view.update(cx, |this, cx| {
+                this.installed_apps = Some(apps);
+                this.installed_apps_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_installed_apps(&mut self, cx: &mut Context<Self>) {
         self.installed_app_page = 0;
         self.installed_app_open = !self.installed_app_open;
+        if self.installed_app_open {
+            self.load_installed_apps(cx);
+        }
         cx.notify();
     }
 
@@ -2460,7 +2546,7 @@ impl SettingsView {
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_installed_apps(cx))),
             );
         if self.installed_app_open {
-            card_blacklist = card_blacklist.child(self.installed_apps_panel(cx));
+            card_blacklist = card_blacklist.child(self.installed_apps_panel(None, cx));
         }
 
         div()
@@ -3843,28 +3929,27 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// Inline picker listing installed desktop applications. Selecting a row
-    /// appends a wildcard rule for its executable to the blacklist field.
-    fn installed_apps_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Shared picker for the blacklist and application jump editor.
+    fn installed_apps_panel(&self, jump_index: Option<usize>, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
-        let query = self
-            .installed_app_filter
-            .read(cx)
-            .value()
-            .trim()
-            .to_ascii_lowercase();
+        let (filter, current_page) = if jump_index.is_some() {
+            (&self.app_jump_filter, self.app_jump_page)
+        } else {
+            (&self.installed_app_filter, self.installed_app_page)
+        };
+        let query = filter.read(cx).value().trim().to_lowercase();
         let apps = self.installed_apps.as_deref().unwrap_or(&[]);
         let filtered: Vec<_> = apps
             .iter()
             .filter(|app| {
                 query.is_empty()
-                    || app.name.to_ascii_lowercase().contains(&query)
-                    || app.exe_name.to_ascii_lowercase().contains(&query)
+                    || app.name.to_lowercase().contains(&query)
+                    || app.exe_name.to_lowercase().contains(&query)
             })
             .collect();
         const PAGE_SIZE: usize = 8;
         let pages = filtered.len().div_ceil(PAGE_SIZE).max(1);
-        let page = self.installed_app_page.min(pages - 1);
+        let page = current_page.min(pages - 1);
         let start = page * PAGE_SIZE;
         let end = (start + PAGE_SIZE).min(filtered.len());
 
@@ -3882,15 +3967,18 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap_2()
-            .child(Input::new(&self.installed_app_filter).w_full());
-        if filtered.is_empty() {
-            panel = panel.child(
-                self.hint("没有匹配的应用；可更换关键词，或直接在上方输入框手动填写通配符规则。"),
-            );
+            .child(Input::new(filter).w_full());
+        if self.installed_apps_loading {
+            panel = panel.child(self.hint("正在读取已安装应用…"));
+        } else if filtered.is_empty() {
+            panel = panel.child(self.hint(if jump_index.is_some() {
+                "没有匹配的应用。可更换关键词，或手动填写目标路径。"
+            } else {
+                "没有匹配的应用。可更换关键词，或手动填写通配符规则。"
+            }));
         }
         for (index, app) in filtered[start..end].iter().enumerate() {
-            let name = app.name.clone();
-            let rule = app.blacklist_rule();
+            let app = (*app).clone();
             panel = panel.child(
                 button(
                     palette,
@@ -3903,7 +3991,18 @@ impl SettingsView {
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.add_installed_app(&name, rule.clone(), window, cx);
+                    if let Some(index) = jump_index {
+                        this.app_jump_picker_open = false;
+                        let key = format!("app:{index}:target");
+                        this.on_field_change(&key, app.exe_path.clone(), cx);
+                        if let Some(input) = this.inputs.get(&key) {
+                            input.update(cx, |state, cx| {
+                                state.set_value(app.exe_path.clone(), window, cx);
+                            });
+                        }
+                    } else {
+                        this.add_installed_app(&app.name, app.blacklist_rule(), window, cx);
+                    }
                 })),
             );
         }
@@ -3916,11 +4015,9 @@ impl SettingsView {
                     .justify_between()
                     .child(
                         button(palette, "installed-app-prev", "上一页", false).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if this.installed_app_page > 0 {
-                                    this.installed_app_page -= 1;
-                                    cx.notify();
-                                }
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_installed_app_page(jump_index, page.saturating_sub(1));
+                                cx.notify();
                             }),
                         ),
                     )
@@ -3933,16 +4030,22 @@ impl SettingsView {
                     .child(
                         button(palette, "installed-app-next", "下一页", false).on_click(
                             cx.listener(move |this, _, _, cx| {
-                                if this.installed_app_page + 1 < pages {
-                                    this.installed_app_page += 1;
-                                    cx.notify();
-                                }
+                                this.set_installed_app_page(jump_index, (page + 1).min(pages - 1));
+                                cx.notify();
                             }),
                         ),
                     ),
             );
         }
         panel.into_any_element()
+    }
+
+    fn set_installed_app_page(&mut self, jump_index: Option<usize>, page: usize) {
+        if jump_index.is_some() {
+            self.app_jump_page = page;
+        } else {
+            self.installed_app_page = page;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4128,7 +4231,7 @@ impl SettingsView {
                             if this
                                 .icon_picker
                                 .as_ref()
-                                .is_some_and(|(key, _)| key == &name)
+                                .is_some_and(|target| target.shortcut() == name)
                             {
                                 this.icon_picker = None;
                             }
@@ -4343,32 +4446,12 @@ impl SettingsView {
                             .text_color(rgb(palette.muted))
                             .child(format!("{:02}", ri + 1)),
                     )
-                    .child(
-                        div()
-                            .id(format!("rule-icon-{si}-{ri}"))
-                            .w(px(32.0))
-                            .h(px(32.0))
-                            .rounded_md()
-                            .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
-                            .bg(rgb(palette.surface))
-                            .border_1()
-                            .border_color(rgb(palette.track_off))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon_source_element(
-                                crate::action_icons::configured_icon_source(&self.draft, rule),
-                                18.0,
-                                palette.text,
-                            ))
-                            .on_click(cx.listener({
-                                let name = name.to_string();
-                                move |this, _, window, cx| {
-                                    this.toggle_icon_picker(&name, ri, window, cx);
-                                }
-                            })),
-                    )
+                    .child(self.action_icon_button(
+                        format!("rule-icon-{si}-{ri}"),
+                        IconTarget::Rule { shortcut: name.to_string(), index: ri },
+                        crate::action_icons::configured_icon_source(&self.draft, rule),
+                        cx,
+                    ))
                     .child(div().flex_1().min_w(px(0.0)).child(self.choice_cell(
                         format!("rule-case-{si}-{ri}"),
                         case_label,
@@ -4403,7 +4486,7 @@ impl SettingsView {
                             .flex_row()
                             .gap_1()
                             .when(!settings_model::action_is_group(&rule.action), |el| {
-                                let script_default = settings_model::script_action_default_hint(
+                                let action_default = settings_model::action_default_hint(
                                     &self.draft,
                                     &rule.action,
                                 );
@@ -4413,7 +4496,7 @@ impl SettingsView {
                                         format!("rule-output-{si}-{ri}"),
                                         &rule.action,
                                         settings_model::rule_output(rule),
-                                        script_default.as_deref(),
+                                        action_default,
                                     )
                                     .on_click(cx.listener({
                                         let name = name.to_string();
@@ -4522,12 +4605,13 @@ impl SettingsView {
             }
         }
 
-        if self
-            .icon_picker
-            .as_ref()
-            .is_some_and(|(n, index)| n == name && *index == ri)
-        {
-            row = row.child(self.icon_picker_panel(name, ri, cx));
+        let icon_target = IconTarget::Rule { shortcut: name.to_string(), index: ri };
+        if self.icon_picker.as_ref() == Some(&icon_target) {
+            row = row.child(self.icon_picker_panel(
+                icon_target,
+                crate::action_icons::configured_icon_source(&self.draft, rule),
+                cx,
+            ));
         }
 
         if expanded {
@@ -4839,6 +4923,7 @@ impl SettingsView {
     ) {
         if let Some(group_id) = settings_model::group_id_for_rule(&self.draft, name, index) {
             settings_model::toggle_group_action(&mut self.draft, &group_id, action);
+            self.icon_picker = None;
         }
         self.issues.clear();
         self.banner = None;
@@ -4929,42 +5014,84 @@ impl SettingsView {
 
     fn toggle_icon_picker(
         &mut self,
-        name: &str,
-        index: usize,
+        target: IconTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let same = self
-            .icon_picker
-            .as_ref()
-            .is_some_and(|(n, i)| n == name && *i == index);
-        self.icon_picker = if same {
-            None
-        } else {
-            Some((name.to_string(), index))
-        };
-        self.rollback_group_if_invalid(window, cx);
-        self.picker = None;
+        if matches!(&target, IconTarget::Rule { .. }) {
+            self.rollback_group_if_invalid(window, cx);
+            self.picker = None;
+        }
+        self.icon_picker = (self.icon_picker.as_ref() != Some(&target)).then_some(target);
         cx.notify();
     }
 
-    /// Inline picker for the vector icon bound to one rule.
-    fn icon_picker_panel(&self, name: &str, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn set_action_icon(&mut self, target: &IconTarget, id: String) -> bool {
+        if self.icon_picker.as_ref() != Some(target) {
+            return false;
+        }
+        let icon = match target {
+            IconTarget::Rule { shortcut, index } => self.draft.shortcuts.get_mut(shortcut)
+                .and_then(|section| section.rules.get_mut(*index))
+                .map(|rule| &mut rule.icon),
+            IconTarget::GroupAction { group_id, index, .. } => self.draft.action_groups.iter_mut()
+                .find(|group| &group.id == group_id)
+                .and_then(|group| group.actions.get_mut(*index))
+                .map(|item| &mut item.icon),
+        };
+        let Some(icon) = icon else {
+            return false;
+        };
+        *icon = Some(id);
+        self.icon_picker = None;
+        self.issues.clear();
+        self.banner = None;
+        true
+    }
+
+    fn action_icon_button(
+        &self,
+        id: String,
+        target: IconTarget,
+        source: crate::action_icons::IconSource<'_>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let palette = self.palette;
+        div()
+            .id(id)
+            .w(px(32.0))
+            .h(px(32.0))
+            .flex_shrink_0()
+            .rounded_md()
+            .when_some(palette.surface_radius, |el, radius| el.rounded(radius / 2.))
+            .bg(rgb(palette.surface))
+            .border_1()
+            .border_color(rgb(palette.track_off))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon_source_element(source, 18.0, palette.text))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_icon_picker(target.clone(), window, cx);
+            }))
+    }
+
+    fn icon_picker_panel(
+        &self,
+        target: IconTarget,
+        source: crate::action_icons::IconSource<'_>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         use crate::action_icons::IconSource;
 
         let palette = self.palette;
-        let current_source = self
-            .draft
-            .shortcuts
-            .get(name)
-            .and_then(|section| section.rules.get(index))
-            .map(|rule| crate::action_icons::configured_icon_source(&self.draft, rule));
-        let current_builtin = match current_source {
-            Some(IconSource::Builtin(icon)) => Some(icon),
+        let current_builtin = match source {
+            IconSource::Builtin(icon) => Some(icon),
             _ => None,
         };
-        let current_custom = match current_source {
-            Some(IconSource::Custom(path)) => Some(path.to_string()),
+        let current_custom = match source {
+            IconSource::Custom(path) => Some(path),
             _ => None,
         };
 
@@ -4993,7 +5120,7 @@ impl SettingsView {
             let icon_id = icon.id();
             row = row.child(
                 div()
-                    .id(format!("icon-pick-{name}-{index}-{icon_id}"))
+                    .id(format!("icon-pick-{icon_id}"))
                     .w(px(92.0))
                     .h(px(64.0))
                     .rounded_md()
@@ -5029,14 +5156,9 @@ impl SettingsView {
                             .child(icon.label()),
                     )
                     .on_click(cx.listener({
-                        let name = name.to_string();
-                        let icon_id = icon_id.to_string();
+                        let target = target.clone();
                         move |this, _, _, cx| {
-                            this.mutate_rule(&name, index, |rule| {
-                                rule.icon = Some(icon_id.clone());
-                            });
-                            this.icon_picker = None;
-                            this.banner = None;
+                            this.set_action_icon(&target, icon_id.to_string());
                             cx.notify();
                         }
                     })),
@@ -5044,7 +5166,7 @@ impl SettingsView {
         }
 
         let custom_selected = current_custom.is_some();
-        let custom_preview = match current_custom.as_deref() {
+        let custom_preview = match current_custom {
             Some(path) => icon_source_element(IconSource::Custom(path), 22.0, palette.text),
             None => AppIcon::Plus
                 .svg(22.0, rgb(palette.muted))
@@ -5053,7 +5175,7 @@ impl SettingsView {
         row =
             row.child(
                 div()
-                    .id(format!("icon-pick-{name}-{index}-custom"))
+                    .id("icon-pick-custom")
                     .w(px(92.0))
                     .h(px(64.0))
                     .rounded_md()
@@ -5083,11 +5205,8 @@ impl SettingsView {
                             "上传图标"
                         },
                     ))
-                    .on_click(cx.listener({
-                        let name = name.to_string();
-                        move |this, _, _, cx| {
-                            this.pick_custom_action_icon(&name, index, cx);
-                        }
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pick_custom_action_icon(target.clone(), cx);
                     })),
             );
         panel = panel.child(row).child(
@@ -5220,6 +5339,16 @@ impl SettingsView {
                     .child("已选动作（第 1 项为工具栏右键默认动作；顺序即二级页顺序）"),
             );
             for (ai, item) in group.actions.iter().enumerate() {
+                let icon_target = IconTarget::GroupAction {
+                    shortcut: name.to_string(),
+                    rule_index: index,
+                    group_id: group_id.to_string(),
+                    index: ai,
+                };
+                let icon_source = crate::action_icons::icon_source_for_id(
+                    item.icon.as_deref(),
+                    crate::action_icons::icon_for_action(&item.action),
+                );
                 let item_label = action_choices(&self.draft)
                     .into_iter()
                     .find(|choice| choice.value == item.action)
@@ -5238,6 +5367,12 @@ impl SettingsView {
                             .text_color(rgb(palette.muted))
                             .child(format!("{:02}", ai + 1)),
                     )
+                    .child(self.action_icon_button(
+                        format!("group-icon-{name}-{index}-{ai}"),
+                        icon_target.clone(),
+                        icon_source,
+                        cx,
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -5250,7 +5385,7 @@ impl SettingsView {
                             .child(item_label),
                     )
                     .child({
-                        let script_default = settings_model::script_action_default_hint(
+                        let action_default = settings_model::action_default_hint(
                             &self.draft,
                             &item.action,
                         );
@@ -5259,7 +5394,7 @@ impl SettingsView {
                             format!("group-output-{name}-{index}-{ai}"),
                             &item.action,
                             output,
-                            script_default.as_deref(),
+                            action_default,
                         )
                         .on_click(cx.listener({
                             let group_id = group_id.to_string();
@@ -5291,6 +5426,7 @@ impl SettingsView {
                                     ai,
                                     -1,
                                 );
+                                this.icon_picker = None;
                                 cx.notify();
                             }
                         })),
@@ -5311,6 +5447,7 @@ impl SettingsView {
                                     ai,
                                     1,
                                 );
+                                this.icon_picker = None;
                                 cx.notify();
                             }
                         })),
@@ -5326,12 +5463,16 @@ impl SettingsView {
                             let group_id = group_id.to_string();
                             move |this, _, _, cx| {
                                 settings_model::remove_group_action(&mut this.draft, &group_id, ai);
+                                this.icon_picker = None;
                                 this.issues.clear();
                                 cx.notify();
                             }
                         })),
                     );
                 selected = selected.child(row);
+                if self.icon_picker.as_ref() == Some(&icon_target) {
+                    selected = selected.child(self.icon_picker_panel(icon_target, icon_source, cx));
+                }
             }
             card = card.child(selected);
         }
@@ -5512,6 +5653,7 @@ impl SettingsView {
             Tab::Prompts => ("添加 AI 对话", "提示词支持选区、剪贴板和时间变量，可按动作启用单向翻译或两种语言互译。"),
             Tab::Scripts => ("添加脚本", "脚本接收 data（selection / clipboard / datetime）。JavaScript 需返回字符串或 JSON 字符串；解释器路径可在配置 JSON 中指定。"),
             Tab::Searchers => ("添加搜索", "URL 模板支持 {{selection}}、{{clipboard}}。可指定浏览器，留空则使用默认浏览器；多行模板会打开多个链接。"),
+            Tab::Apps => ("添加应用跳转", "选择目标应用。启动参数支持 {{selection}}、{{clipboard}}。"),
             _ => unreachable!("not a custom definition tab"),
         };
         let ids: Vec<&str> = match tab {
@@ -5526,6 +5668,7 @@ impl SettingsView {
             Tab::Prompts => self.draft.prompts.iter().map(|x| x.id.as_str()).collect(),
             Tab::Scripts => self.draft.scripts.iter().map(|x| x.id.as_str()).collect(),
             Tab::Searchers => self.draft.searchers.iter().map(|x| x.id.as_str()).collect(),
+            Tab::Apps => self.draft.apps.iter().map(|x| x.id.as_str()).collect(),
             _ => unreachable!(),
         };
         let count = ids.len();
@@ -5539,6 +5682,7 @@ impl SettingsView {
             Tab::Prompts => move_prompt,
             Tab::Scripts => move_script,
             Tab::Searchers => move_searcher,
+            Tab::Apps => move_app_jump,
             _ => unreachable!(),
         };
         let remove_item: RemoveCustomItem = match tab {
@@ -5548,6 +5692,7 @@ impl SettingsView {
             Tab::Prompts => remove_prompt,
             Tab::Scripts => remove_script,
             Tab::Searchers => remove_searcher,
+            Tab::Apps => remove_app_jump,
             _ => unreachable!(),
         };
         let selected_rows: HashSet<usize> = self
@@ -5613,6 +5758,7 @@ impl SettingsView {
                                     Tab::Prompts => add_prompt(&mut this.draft),
                                     Tab::Scripts => add_script(&mut this.draft),
                                     Tab::Searchers => add_searcher(&mut this.draft),
+                                    Tab::Apps => add_app_jump(&mut this.draft),
                                     _ => unreachable!(),
                                 }
                                 this.custom_editor = Some((tab, count));
@@ -5727,6 +5873,14 @@ impl SettingsView {
                             }),
                     )
                 })
+                .when(tab == Tab::Apps, |row| {
+                    let target = &self.draft.apps[index].target;
+                    row.child(
+                        div().max_w(relative(0.45)).overflow_hidden().text_ellipsis().whitespace_nowrap().text_xs().text_color(rgb(palette.muted)).child(
+                            if target.is_empty() { "未选择应用".to_string() } else { target.clone() }
+                        ),
+                    )
+                })
                 .child(
                     (if active {
                         AppIcon::ChevronDown
@@ -5805,6 +5959,7 @@ impl SettingsView {
                     this.custom_editor = (!active).then_some((tab, index));
                     this.prompt_picker = None;
                     this.searcher_browser_picker = None;
+                    this.app_jump_picker_open = false;
                     if active && tab == Tab::Prompts {
                         this.prompt_advanced = false;
                     }
@@ -5836,6 +5991,68 @@ impl SettingsView {
         self.appearance_picker = None;
         self.prompt_picker = None;
         self.searcher_browser_picker = None;
+        self.app_jump_picker_open = false;
+    }
+
+    fn default_output_row(&self, tab: Tab, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        use settings_model::{definition_output, set_action_output, ActionOutput};
+
+        let (mode, clipboard, default) = match tab {
+            Tab::Scripts => {
+                let script = &self.draft.scripts[index];
+                (script.output_mode, script.clipboard, ActionOutput::Copy)
+            }
+            Tab::Apps => {
+                let app = &self.draft.apps[index];
+                (app.output_mode, app.clipboard, ActionOutput::PopupCopy)
+            }
+            _ => unreachable!(),
+        };
+        let current = definition_output(mode, clipboard, default);
+        let palette = self.palette;
+        setting_row(
+            palette,
+            "默认输出",
+            Some("规则或动作组的输出方式选「跟随动作」时使用此设置。点击右侧按钮切换。"),
+            button(
+                palette,
+                format!("{}-default-output-{index}", tab.code()),
+                current.label(),
+                false,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let fields = match tab {
+                    Tab::Scripts => this
+                        .draft
+                        .scripts
+                        .get_mut(index)
+                        .map(|script| (&mut script.output_mode, &mut script.clipboard)),
+                    Tab::Apps => this
+                        .draft
+                        .apps
+                        .get_mut(index)
+                        .map(|app| (&mut app.output_mode, &mut app.clipboard)),
+                    _ => unreachable!(),
+                };
+                let Some((mode, clipboard)) = fields else {
+                    return;
+                };
+                let next = match definition_output(*mode, *clipboard, default).next() {
+                    ActionOutput::Follow => ActionOutput::Copy,
+                    output => output,
+                };
+                let stored = if next == default {
+                    ActionOutput::Follow
+                } else {
+                    next
+                };
+                set_action_output(mode, clipboard, stored);
+                this.issues.clear();
+                this.banner = None;
+                cx.notify();
+            }))
+            .into_any_element(),
+        )
     }
 
     fn custom_editor_panel(&self, tab: Tab, index: usize, cx: &mut Context<Self>) -> Div {
@@ -5847,6 +6064,7 @@ impl SettingsView {
             Tab::Prompts => "prompt",
             Tab::Scripts => "script",
             Tab::Searchers => "searcher",
+            Tab::Apps => "app",
             _ => unreachable!(),
         };
         let mut actions = div().flex().items_center().gap_2();
@@ -5921,49 +6139,45 @@ impl SettingsView {
                         }
                     })),
                 )
-                .child({
-                    let script = &self.draft.scripts[index];
-                    let default_label = settings_model::script_default_output_label(
-                        settings_model::action_output(script.output_mode, script.clipboard),
-                    );
-                    setting_row(
-                        palette,
-                        "默认输出",
-                        Some("规则输出方式选「跟随动作」时使用此默认；规则单独指定输出方式时以规则为准。点击右侧按钮切换。"),
-                        button(
-                            palette,
-                            format!("script-default-output-{index}"),
-                            default_label,
-                            false,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(script) = this.draft.scripts.get_mut(index) {
-                                let current = settings_model::action_output(
-                                    script.output_mode,
-                                    script.clipboard,
-                                );
-                                // Follow and Copy both mean the built-in copy default;
-                                // skip the duplicate stop so every click visibly changes.
-                                let next = match current {
-                                    settings_model::ActionOutput::Follow
-                                    | settings_model::ActionOutput::Copy => {
-                                        settings_model::ActionOutput::Popup
-                                    }
-                                    other => other.next(),
-                                };
-                                settings_model::set_action_output(
-                                    &mut script.output_mode,
-                                    &mut script.clipboard,
-                                    next,
-                                );
-                                cx.notify();
-                            }
-                        }))
-                        .into_any_element(),
-                    )
-                })
+                .child(self.default_output_row(tab, index, cx))
                 .child(self.field_block(&field("script"))),
             Tab::Searchers => panel.child(self.field_block(&field("url"))),
+            Tab::Apps => panel
+                .child(self.field_row(&field("target")))
+                .child(
+                    button(
+                        palette,
+                        "app-jump-select",
+                        if self.app_jump_picker_open { "收起应用列表" } else { "选择已安装应用" },
+                        false,
+                    )
+                    .self_start()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.app_jump_picker_open = !this.app_jump_picker_open;
+                        if this.app_jump_picker_open {
+                            this.app_jump_page = 0;
+                            this.load_installed_apps(cx);
+                        }
+                        cx.notify();
+                    })),
+                )
+                .when(self.app_jump_picker_open, |panel| {
+                    panel.child(self.installed_apps_panel(Some(index), cx))
+                })
+                .child(self.toggle_control(
+                    "app-jump-existing-window",
+                    "仅切换到已打开的窗口",
+                    self.draft.apps[index].existing_window_only,
+                    ToggleTarget::AppJumpExistingWindow(index),
+                    cx,
+                ))
+                .when(self.draft.apps[index].existing_window_only, |panel| {
+                    panel.child(self.hint("按目标程序路径查找窗口。复制和弹窗使用划选原文。"))
+                })
+                .when(!self.draft.apps[index].existing_window_only, |panel| {
+                    panel.child(self.field_block(&field("args_template")))
+                })
+                .child(self.default_output_row(tab, index, cx)),
             _ => unreachable!(),
         }
     }
@@ -7439,6 +7653,50 @@ impl SettingsView {
         .detach();
     }
 
+    fn open_contact_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let palette = self.palette;
+        let settings = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let settings = settings.clone();
+            dialog
+                .title("联系我们")
+                .centered()
+                .width(px(336.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_3()
+                        .child(div().text_sm().child("RustyText 体验交流群"))
+                        .child(img(contact_qr_image()).size(px(256.0)).rounded_md())
+                        .child(div().text_sm().child(format!("QQ群号：{CONTACT_QQ_GROUP}")))
+                        .child(
+                            button_with_icon(
+                                palette,
+                                "about-copy-group-number",
+                                AppIcon::Copy,
+                                "复制群号",
+                                true,
+                            )
+                            .on_click(move |_, window, cx| {
+                                let result = crate::platform::clipboard::set_clipboard_text(
+                                    CONTACT_QQ_GROUP,
+                                );
+                                let _ = settings.update(cx, |this, cx| {
+                                    this.banner = Some(match result {
+                                        Ok(()) => Banner::ok("已复制群号到剪贴板"),
+                                        Err(err) => Banner::err(format!("复制失败：{err}")),
+                                    });
+                                    cx.notify();
+                                });
+                                window.close_dialog(cx);
+                            }),
+                        ),
+                )
+        });
+    }
+
     fn about_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
         let theme = Theme::global(cx);
@@ -7560,26 +7818,13 @@ impl SettingsView {
                     ),
             )
             .child(
-                card(palette, theme)
-                    .id("about-uninstall")
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px_4()
-                    .py_2()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(palette.accent_soft)))
-                    .child(div().text_sm().child("卸载"))
-                    .child(
-                        div()
-                            .size(px(28.0))
-                            .rounded_full()
-                            .bg(rgb(palette.inset))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(AppIcon::ChevronRight.svg(14.0, rgb(palette.text_soft))),
-                    )
+                about_action_card(palette, theme, "about-contact", "联系我们")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_contact_dialog(window, cx);
+                    })),
+            )
+            .child(
+                about_action_card(palette, theme, "about-uninstall", "卸载")
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Err(err) = open_uninstaller() {
                             this.banner = Some(Banner::err(err));
@@ -7930,6 +8175,34 @@ fn card(palette: Palette, theme: &Theme) -> Div {
     }
 }
 
+fn about_action_card(
+    palette: Palette,
+    theme: &Theme,
+    id: &'static str,
+    label: &'static str,
+) -> Stateful<Div> {
+    card(palette, theme)
+        .id(id)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px_4()
+        .py_2()
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(palette.accent_soft)))
+        .child(div().text_sm().child(label))
+        .child(
+            div()
+                .size(px(28.0))
+                .rounded_full()
+                .bg(rgb(palette.inset))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(AppIcon::ChevronRight.svg(14.0, rgb(palette.text_soft))),
+        )
+}
+
 fn inset_panel_border(theme: &Theme, light_border_override: Option<Hsla>) -> Hsla {
     if theme.is_dark() {
         // Keep nested outlines quieter than the outer card without changing widths.
@@ -8174,10 +8447,10 @@ fn output_mode_button(
     id: impl Into<ElementId>,
     action: &str,
     output: settings_model::ActionOutput,
-    script_default: Option<&str>,
+    action_default: Option<&str>,
 ) -> Button {
     let label =
-        settings_model::action_output_label_with_default(action, output, script_default);
+        settings_model::action_output_label_with_default(action, output, action_default);
     Button::new(id)
         .ghost()
         .size(px(32.0))
@@ -8399,7 +8672,8 @@ impl Render for SettingsView {
             | Tab::Predicates
             | Tab::Prompts
             | Tab::Scripts
-            | Tab::Searchers) => self.custom_tab(tab, cx),
+            | Tab::Searchers
+            | Tab::Apps) => self.custom_tab(tab, cx),
             Tab::Services => self.services_tab(cx),
             Tab::General => self.general_tab(cx),
             Tab::Extensions => self.extensions_tab(cx),

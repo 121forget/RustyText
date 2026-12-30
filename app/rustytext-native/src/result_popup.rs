@@ -249,9 +249,10 @@ struct WindowState {
     rerun: Option<RerunHook>,
     session_id: Cell<Option<u64>>,
     pending: RefCell<Option<Arc<PendingPrompt>>>,
-    /// Window that owned the selection before the popup opened; the insert
-    /// button hands focus back to it before pasting the result.
-    source_window: Option<isize>,
+    /// Most recently clicked destination for inserting the result. Starts with
+    /// the selection's source window and follows input windows clicked while
+    /// this popup is open.
+    insert_target_window: Cell<Option<isize>>,
     /// True for a built-in text result (no AI session or follow-up composer).
     plain: Cell<bool>,
     /// True for a translation popup, where the target language stays switchable
@@ -1049,17 +1050,38 @@ impl WindowState {
         self.controls(hwnd);
     }
 
-    /// Hands focus back to the source application and pastes the result over
-    /// its selection through the clipboard. Mirrors the reference popup's
-    /// `replaceSelection`: the result stays on the clipboard so the delayed
-    /// paste can never read restored contents.
+    fn remember_insert_target(&self, popup: HWND, clicked: HWND) {
+        if clicked.is_null() || unsafe { IsWindow(clicked) } == 0 {
+            return;
+        }
+        let root = unsafe { GetAncestor(clicked, GA_ROOT) };
+        let root_owner = unsafe { GetAncestor(clicked, GA_ROOTOWNER) };
+        if root_owner == popup {
+            return;
+        }
+        let target = if root.is_null() { clicked } else { root };
+        let current = self.insert_target_window.get();
+        let next = target_window_after_click(current, popup, target);
+        if next != current && next.is_some_and(|target| unsafe { IsWindow(target as HWND) } == 0) {
+            return;
+        }
+        self.insert_target_window.set(next);
+    }
+
+    /// Pastes the result into the most recently activated input window through
+    /// the clipboard. The result stays on the clipboard so a delayed paste
+    /// cannot read restored contents.
     fn insert_result(&self, hwnd: HWND) {
         let text = self.copy_text.borrow().clone();
         if text.is_empty() {
             return;
         }
-        let Some(source) = self.source_window.filter(|window| *window != 0) else {
-            unsafe { set_text(GetDlgItem(hwnd, STATUS), "插入失败：未找到原窗口") };
+        let Some(target) = self
+            .insert_target_window
+            .get()
+            .filter(|window| *window != 0)
+        else {
+            unsafe { set_text(GetDlgItem(hwnd, STATUS), "插入失败：未找到目标窗口") };
             return;
         };
         if crate::platform::clipboard::set_clipboard_text(&text).is_err() {
@@ -1070,11 +1092,11 @@ impl WindowState {
         unsafe {
             ShowWindow(hwnd, SW_HIDE);
         }
-        if !crate::platform::focus_window(source) {
+        if !crate::platform::focus_window(target) {
             unsafe {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 SetForegroundWindow(hwnd);
-                set_text(GetDlgItem(hwnd, STATUS), "插入失败：无法切回原窗口");
+                set_text(GetDlgItem(hwnd, STATUS), "插入失败：无法切回目标窗口");
             }
             return;
         }
@@ -1085,6 +1107,14 @@ impl WindowState {
                 set_text(GetDlgItem(hwnd, STATUS), "插入失败，请重试");
             }
         }
+    }
+}
+
+fn target_window_after_click(current: Option<isize>, popup: HWND, clicked: HWND) -> Option<isize> {
+    if clicked.is_null() || clicked == popup {
+        current
+    } else {
+        Some(clicked as isize)
     }
 }
 
@@ -1178,7 +1208,7 @@ impl ResultPopup {
             rerun,
             session_id: Cell::new(session_id),
             pending: RefCell::new(pending),
-            source_window,
+            insert_target_window: Cell::new(source_window),
             plain: Cell::new(plain),
             translation: Cell::new(translation),
             translation_started: Cell::new(false),
@@ -1502,6 +1532,8 @@ impl ResultPopup {
         if !self.visible() || window_contains_point(self.data.target_list.get(), point) {
             return;
         }
+        self.data
+            .remember_insert_target(self.hwnd, unsafe { WindowFromPoint(point) });
         if !self.pinned() && !window_contains_point(self.hwnd, point) {
             unsafe { SendMessageW(self.hwnd, WM_CLOSE, 0, 0) };
         } else if !self.data.target_list.get().is_null()
@@ -1881,6 +1913,7 @@ unsafe extern "system" fn window_proc(
             0
         },
         WM_ACTIVATE if (wparam & 0xffff) as u32 == WA_INACTIVE => {
+            state.remember_insert_target(hwnd, lparam as HWND);
             state.dismiss_target_list();
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -3316,6 +3349,21 @@ mod tests {
         assert_eq!(wheel_lines(120), -3);
         assert_eq!(wheel_lines(-120), 3);
         assert_eq!(wheel_lines(1), -1);
+    }
+
+    #[test]
+    fn insert_target_tracks_the_window_under_the_mouse_click() {
+        let popup = 20 as HWND;
+        let original = Some(10);
+        assert_eq!(
+            target_window_after_click(original, popup, null_mut()),
+            original
+        );
+        assert_eq!(target_window_after_click(original, popup, popup), original);
+        assert_eq!(
+            target_window_after_click(original, popup, 30 as HWND),
+            Some(30)
+        );
     }
 
     #[test]

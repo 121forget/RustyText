@@ -5,7 +5,7 @@
 //! Action output policy, built-in result helpers, history and request guard
 //! (commit 91d940e, `src/lib/executor.ts`).
 
-use crate::model::{Entry, Rule};
+use crate::model::{AppJump, Entry, Rule};
 use regex::Regex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -95,6 +95,9 @@ pub fn is_text_processor_action(action: &str) -> bool {
 pub fn default_output_for_action(action: &str, result: &str) -> OutputDecision {
     match action {
         "" => OutputDecision::None,
+        _ if action.starts_with(crate::constants::APP_MARK) => OutputDecision::Popup {
+            copy_on_popup: true,
+        },
         "latex_to_omml" => OutputDecision::Popup {
             copy_on_popup: false,
         },
@@ -106,6 +109,39 @@ pub fn default_output_for_action(action: &str, result: &str) -> OutputDecision {
             text: result.to_string(),
         },
     }
+}
+
+/// Expands application arguments once. Replacement text is never scanned
+/// again, so user text containing a template token stays literal.
+pub fn plan_app_jump(app: &AppJump, selection: &str, clipboard: &str) -> (String, bool) {
+    let template = app.args_template.as_str();
+    if template.is_empty() {
+        return (String::new(), false);
+    }
+    let mut output = String::with_capacity(template.len());
+    let mut rest = template;
+    let mut used_clipboard = false;
+    while let Some(start) = rest.find("{{") {
+        output.push_str(&rest[..start]);
+        let token_start = &rest[start..];
+        let Some(end) = token_start.find("}}") else {
+            output.push_str(token_start);
+            rest = "";
+            break;
+        };
+        let token = &token_start[..end + 2];
+        match token {
+            "{{selection}}" => output.push_str(selection),
+            "{{clipboard}}" => {
+                output.push_str(clipboard);
+                used_clipboard = true;
+            }
+            _ => output.push_str(token),
+        }
+        rest = &token_start[end + 2..];
+    }
+    output.push_str(rest);
+    (output, used_clipboard)
 }
 
 /// Output branch shared by builtin/script executors: preview first, then the
@@ -132,20 +168,31 @@ pub fn decide_output(rule: &Rule, result: &str) -> OutputDecision {
     }
 }
 
-/// Script output decision: when the rule leaves both `outputMode` and
-/// `clipboard` unset ("follow action"), fall back to the script's own default
-/// output settings (`Script.output_mode` / `Script.clipboard`).
-/// 维护标记：改动此默认解析逻辑时，请同步 `settings_model.rs` 的
-/// `script_action_default_hint`（规则按钮「跟随动作（…）」提示文案）。
+/// Resolve the script's default when the rule follows the action.
 pub fn decide_script_output(
     rule: &Rule,
     script: &crate::model::Script,
     result: &str,
 ) -> OutputDecision {
-    if rule.output_mode.is_none() && rule.clipboard.is_none() {
+    decide_output_with_default(rule, script.output_mode, script.clipboard, result)
+}
+
+/// Use the action's output settings when the rule leaves both fields unset.
+/// 维护标记：改动此默认解析逻辑时，请同步 `settings_model.rs` 的
+/// `action_default_hint`（规则按钮「跟随动作（…）」提示文案）。
+pub fn decide_output_with_default(
+    rule: &Rule,
+    output_mode: Option<crate::model::OutputMode>,
+    clipboard: Option<bool>,
+    result: &str,
+) -> OutputDecision {
+    if rule.output_mode.is_none()
+        && rule.clipboard.is_none()
+        && (output_mode.is_some() || clipboard.is_some())
+    {
         let mut effective = rule.clone();
-        effective.output_mode = script.output_mode;
-        effective.clipboard = script.clipboard;
+        effective.output_mode = output_mode;
+        effective.clipboard = clipboard;
         decide_output(&effective, result)
     } else {
         decide_output(rule, result)

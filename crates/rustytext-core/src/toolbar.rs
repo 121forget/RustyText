@@ -3,7 +3,7 @@
 //! `commands/window.rs`).
 
 use crate::constants::{
-    GROUP_MARK, PROMPT_MARK, SEARCHER_MARK, TOOLBAR_ACTION_COUNT_MAX, TOOLBAR_ACTION_COUNT_MIN,
+    APP_MARK, GROUP_MARK, PROMPT_MARK, SEARCHER_MARK, TOOLBAR_ACTION_COUNT_MAX, TOOLBAR_ACTION_COUNT_MIN,
     TOOLBAR_POSITION_OFFSET_MAX, TOOLBAR_POSITION_OFFSET_MIN,
 };
 use crate::gesture::Point;
@@ -29,6 +29,7 @@ pub fn toolbar_label(rule: &Rule) -> String {
     if let Some(id) = action
         .strip_prefix(SEARCHER_MARK)
         .or_else(|| action.strip_prefix(PROMPT_MARK))
+        .or_else(|| action.strip_prefix(APP_MARK))
     {
         return id.to_string();
     }

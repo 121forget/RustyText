@@ -241,7 +241,7 @@ impl ActionIcon {
 
 /// Default icon for a bound action identifier.
 pub fn icon_for_action(action: &str) -> ActionIcon {
-    use rustytext_core::constants::{GROUP_MARK, PROMPT_MARK, SCRIPT_MARK, SEARCHER_MARK};
+    use rustytext_core::constants::{APP_MARK, GROUP_MARK, PROMPT_MARK, SCRIPT_MARK, SEARCHER_MARK};
 
     if action.starts_with(GROUP_MARK) {
         return ActionIcon::More;
@@ -254,6 +254,9 @@ pub fn icon_for_action(action: &str) -> ActionIcon {
     }
     if action.starts_with(SEARCHER_MARK) {
         return ActionIcon::Search;
+    }
+    if action.starts_with(APP_MARK) {
+        return ActionIcon::GoToLocation;
     }
     match action {
         "copy" => ActionIcon::Copy,
