@@ -1,6 +1,7 @@
 # Rust build output
 /target/
 **/target/
+/.tools/
 
 # JavaScript and package-manager caches
 node_modules/
@@ -62,6 +63,7 @@ CACHEDIR.TAG
 *.jpeg
 *.csv
 !assets/readme/*.png
+!/app/rustytext-native/assets/qq-group-qr.jpg
 
 # Local workspace metadata and imported reference material
 .obsidian/

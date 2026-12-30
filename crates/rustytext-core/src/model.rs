@@ -300,6 +300,29 @@ pub struct Script {
     pub extra: Map<String, Value>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AppJump {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub existing_window_only: bool,
+    #[serde(default)]
+    pub args_template: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_mode: Option<OutputMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard: Option<bool>,
+    #[serde(default, flatten, skip_serializing_if = "is_empty_map")]
+    pub extra: Map<String, Value>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Regexp {
@@ -481,6 +504,8 @@ pub struct ConfigFile {
     pub searchers: Vec<Searcher>,
     #[serde(default)]
     pub scripts: Vec<Script>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apps: Vec<AppJump>,
     #[serde(default)]
     pub regexps: Vec<Regexp>,
     #[serde(default)]

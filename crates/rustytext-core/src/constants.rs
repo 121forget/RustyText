@@ -31,6 +31,7 @@ pub const PREDICATE_MARK: &str = "predicate-";
 pub const SCRIPT_MARK: &str = "script-";
 pub const PROMPT_MARK: &str = "prompt-";
 pub const SEARCHER_MARK: &str = "searcher-";
+pub const APP_MARK: &str = "app-";
 pub const GROUP_MARK: &str = "group-";
 
 /// Limits for user-defined action groups (a toolbar secondary page).

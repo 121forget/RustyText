@@ -9,8 +9,8 @@ use rustytext_core::config::{
 };
 use rustytext_core::matcher::{BUILTIN_CASES, PROGRAMMING_CASES};
 use rustytext_core::model::{
-    ActionGroup, ConfigFile, DisplayMode, ExecutionMode, GroupAction, Model, OutputMode, Predicate,
-    Prompt, Regexp, Rule, Script, ScriptLang, Searcher, Shortcut, NATURAL_CASES,
+    ActionGroup, AppJump, ConfigFile, DisplayMode, ExecutionMode, GroupAction, Model, OutputMode,
+    Predicate, Prompt, Regexp, Rule, Script, ScriptLang, Searcher, Shortcut, NATURAL_CASES,
 };
 use rustytext_core::shortcut::{
     classify_shortcut, is_mouse_shortcut, KeyboardShortcut, ShortcutKind, MOD_ALT, MOD_CONTROL,
@@ -29,6 +29,7 @@ pub enum Tab {
     Prompts,
     Scripts,
     Searchers,
+    Apps,
     Services,
     General,
     Extensions,
@@ -46,6 +47,7 @@ impl Tab {
             Tab::Prompts => "AI 对话",
             Tab::Scripts => "脚本执行",
             Tab::Searchers => "网页搜索",
+            Tab::Apps => "跳转应用",
             Tab::Services => "服务凭证",
             Tab::General => "常规设置",
             Tab::Extensions => "扩展设置",
@@ -63,6 +65,7 @@ impl Tab {
             Tab::Prompts => "prompts",
             Tab::Scripts => "scripts",
             Tab::Searchers => "searchers",
+            Tab::Apps => "apps",
             Tab::Services => "services",
             Tab::General => "general",
             Tab::Extensions => "extensions",
@@ -419,6 +422,12 @@ pub fn field_specs(config: &ConfigFile) -> Vec<FieldSpec> {
             "https://example.com/search?q={{selection}}",
             Some(format!("searchers[{si}].url")),
         );
+    }
+
+    for (ai, app) in config.apps.iter().enumerate() {
+        push(&mut out, format!("app:{ai}:id"), app.id.clone(), false, "动作 id（用于 app-<id>）", None);
+        push(&mut out, format!("app:{ai}:target"), app.target.clone(), false, "应用 exe 路径、协议 URI 或 shell:AppsFolder\\...", Some(format!("apps[{ai}].target")));
+        push(&mut out, format!("app:{ai}:args_template"), app.args_template.clone(), false, "参数模板，支持 {{selection}}、{{clipboard}}", None);
     }
 
     for (pi, provider) in config.providers.iter().enumerate() {
@@ -813,6 +822,42 @@ pub fn apply_field(config: &mut ConfigFile, key: &str, value: &str) -> Result<()
                     }
                     Ok(())
                 }
+                Some("app") => {
+                    let field = *parts.get(2).ok_or_else(|| "未知应用字段".to_string())?;
+                    if field == "id" {
+                        let new_id = value.trim();
+                        if new_id.is_empty() {
+                            return Err("应用标识不能为空".into());
+                        }
+                        if config.apps.iter().enumerate().any(|(i, app)| i != index && app.id == new_id) {
+                            return Err("应用标识已存在".into());
+                        }
+                        let old_id = config.apps.get(index).ok_or_else(|| "条目已不存在".to_string())?.id.clone();
+                        config.apps[index].id = new_id.to_string();
+                        if old_id != new_id {
+                            let old_action = format!("{}{}", rustytext_core::constants::APP_MARK, old_id);
+                            let new_action = format!("{}{}", rustytext_core::constants::APP_MARK, new_id);
+                            for section in config.shortcuts.values_mut() {
+                                for rule in &mut section.rules {
+                                    if rule.action == old_action { rule.action = new_action.clone(); }
+                                }
+                            }
+                            for group in &mut config.action_groups {
+                                for item in &mut group.actions {
+                                    if item.action == old_action { item.action = new_action.clone(); }
+                                }
+                            }
+                        }
+                    } else {
+                        let app = config.apps.get_mut(index).ok_or_else(|| "条目已不存在".to_string())?;
+                        match field {
+                            "target" => app.target = value.trim().to_string(),
+                            "args_template" => app.args_template = value.to_string(),
+                            _ => return Err("未知应用字段".into()),
+                        }
+                    }
+                    Ok(())
+                }
                 Some("provider") => {
                     let provider = config
                         .providers
@@ -872,7 +917,9 @@ pub fn field_label(key: &str) -> &'static str {
             Some("case") => "文本类型 / 条件 case",
             Some("action") => "动作 action",
             _ => match other.split(':').nth(2) {
-                Some("id") if other.starts_with("prompt:") => "动作名称",
+                Some("id") if other.starts_with("prompt:") || other.starts_with("app:") => "动作名称",
+                Some("target") if other.starts_with("app:") => "目标应用",
+                Some("args_template") if other.starts_with("app:") => "启动参数模板",
                 Some("id") => "ID",
                 Some("provider") => "模型提供商",
                 Some("model") => "模型",
@@ -938,6 +985,12 @@ pub fn issue_path_for_key(config: &ConfigFile, key: &str) -> Option<String> {
                 "searcher" => match parts.get(2).copied() {
                     Some(field @ ("url" | "browser")) => {
                         Some(format!("searchers[{index}].{field}"))
+                    }
+                    _ => None,
+                },
+                "app" => match parts.get(2).copied() {
+                    Some(field @ ("id" | "target" | "args_template")) => {
+                        Some(format!("apps[{index}].{field}"))
                     }
                     _ => None,
                 },
@@ -1126,14 +1179,16 @@ impl ActionOutput {
 pub fn action_output_label_with_default(
     action: &str,
     output: ActionOutput,
-    script_default: Option<&str>,
+    action_default: Option<&str>,
 ) -> String {
     match output {
         ActionOutput::Follow => {
-            let default = if let Some(custom) = script_default {
+            let default = if let Some(custom) = action_default {
                 custom
             } else if action == "latex_to_omml" {
                 "弹窗"
+            } else if action.starts_with(rustytext_core::constants::APP_MARK) {
+                "弹窗 + 复制"
             } else if action == "open_urls"
                 || action == "open_paths"
                 || action.starts_with("searcher-")
@@ -1152,32 +1207,30 @@ pub fn action_output_label_with_default(
     }
 }
 
-/// Label for the script editor's own default output button. The editor itself
-/// configures the default, so `Follow` (built-in copy default) is shown plainly
-/// as `复制` rather than a redundant "默认（复制）".
-pub fn script_default_output_label(output: ActionOutput) -> String {
-    match output {
-        ActionOutput::Follow => "复制".to_string(),
-        other => other.label().to_string(),
+/// Resolve the output shown in an action definition's editor.
+pub fn definition_output(
+    output_mode: Option<OutputMode>,
+    clipboard: Option<bool>,
+    default: ActionOutput,
+) -> ActionOutput {
+    match action_output(output_mode, clipboard) {
+        ActionOutput::Follow => default,
+        output => output,
     }
 }
 
-/// When `action` is `script-<id>`, returns the short label of the script's
-/// configured default output (e.g. "弹窗") for the "跟随动作（…）" hint.
-/// Returns `None` when the script itself uses the built-in default (copy).
-/// 维护标记：与 `executor.rs::decide_script_output` 的解析规则保持一致。
-pub fn script_action_default_hint(config: &ConfigFile, action: &str) -> Option<String> {
-    let id = action.strip_prefix("script-")?;
-    let script = config.scripts.iter().find(|s| s.id == id)?;
-    let label = match action_output(script.output_mode, script.clipboard) {
-        ActionOutput::Follow => return None,
-        ActionOutput::Copy => "复制",
-        ActionOutput::Popup => "弹窗",
-        ActionOutput::PopupCopy => "弹窗 + 复制",
-        ActionOutput::Replace => "直接替换",
-        ActionOutput::Silent => "无输出",
+/// 维护标记：与 `executor.rs::decide_output_with_default` 的解析规则保持一致。
+pub fn action_default_hint(config: &ConfigFile, action: &str) -> Option<&'static str> {
+    let (mode, clipboard) = if let Some(id) = action.strip_prefix("script-") {
+        let script = config.scripts.iter().find(|script| script.id == id)?;
+        (script.output_mode, script.clipboard)
+    } else {
+        let id = action.strip_prefix(rustytext_core::constants::APP_MARK)?;
+        let app = config.apps.iter().find(|app| app.id == id)?;
+        (app.output_mode, app.clipboard)
     };
-    Some(label.to_string())
+    let output = action_output(mode, clipboard);
+    (output != ActionOutput::Follow).then(|| output.label())
 }
 
 #[cfg(test)]
@@ -1187,18 +1240,17 @@ mod script_default_tests {
 
     #[test]
     fn script_default_labels_and_follow_hint_match_runtime() {
-        assert_eq!(script_default_output_label(ActionOutput::Follow), "复制");
-        assert_eq!(script_default_output_label(ActionOutput::Popup), "弹窗");
+        assert_eq!(definition_output(None, None, ActionOutput::Copy), ActionOutput::Copy);
         let mut cfg = ConfigFile::default();
         cfg.scripts.push(Script {
             id: "文本统计".into(),
             output_mode: Some(OutputMode::Popup),
             ..Default::default()
         });
-        let hint = script_action_default_hint(&cfg, "script-文本统计");
-        assert_eq!(hint.as_deref(), Some("弹窗"));
+        let hint = action_default_hint(&cfg, "script-文本统计");
+        assert_eq!(hint, Some("弹窗"));
         assert_eq!(
-            action_output_label_with_default("script-文本统计", ActionOutput::Follow, hint.as_deref()),
+            action_output_label_with_default("script-文本统计", ActionOutput::Follow, hint),
             "跟随动作（弹窗）"
         );
         // Built-in default script returns None -> falls back to copy hint.
@@ -1206,10 +1258,10 @@ mod script_default_tests {
             id: "plain".into(),
             ..Default::default()
         });
-        assert!(script_action_default_hint(&cfg, "script-plain").is_none());
-        assert!(script_action_default_hint(&cfg, "script-missing").is_none());
-        assert!(script_action_default_hint(&cfg, "copy").is_none());
-        let label = action_output_label_with_default("script-文本统计", ActionOutput::Copy, hint.as_deref());
+        assert!(action_default_hint(&cfg, "script-plain").is_none());
+        assert!(action_default_hint(&cfg, "script-missing").is_none());
+        assert!(action_default_hint(&cfg, "copy").is_none());
+        let label = action_output_label_with_default("script-文本统计", ActionOutput::Copy, hint);
         assert_eq!(label, "复制", "rule-level explicit output ignores script default");
     }
 }
@@ -1665,6 +1717,32 @@ pub fn move_searcher(config: &mut ConfigFile, index: usize, delta: isize) {
     }
 }
 
+pub fn add_app_jump(config: &mut ConfigFile) {
+    let existing: Vec<String> = config.apps.iter().map(|app| app.id.clone()).collect();
+    let id = unique_id("app", |candidate| existing.iter().any(|item| item == candidate));
+    config.apps.push(AppJump { id, ..Default::default() });
+}
+
+pub fn remove_app_jump(config: &mut ConfigFile, index: usize) {
+    if index < config.apps.len() {
+        let id = config.apps.remove(index).id;
+        let action = format!("{}{}", rustytext_core::constants::APP_MARK, id);
+        for section in config.shortcuts.values_mut() {
+            section.rules.retain(|rule| rule.action != action);
+        }
+        for group in &mut config.action_groups {
+            group.actions.retain(|item| item.action != action);
+        }
+    }
+}
+
+pub fn move_app_jump(config: &mut ConfigFile, index: usize, delta: isize) {
+    let target = index as isize + delta;
+    if target >= 0 && (target as usize) < config.apps.len() {
+        config.apps.swap(index, target as usize);
+    }
+}
+
 pub fn add_provider(config: &mut ConfigFile) {
     let mut n = 1;
     while config
@@ -1971,6 +2049,13 @@ pub fn action_choices(config: &ConfigFile) -> Vec<Choice> {
             "网页搜索",
         ));
     }
+    for app in &config.apps {
+        out.push(choice(
+            format!("{}{}", rustytext_core::constants::APP_MARK, app.id),
+            app.id.clone(),
+            Tab::Apps.label(),
+        ));
+    }
     out
 }
 
@@ -2010,6 +2095,7 @@ pub fn action_display(action: &str) -> String {
         rustytext_core::constants::PROMPT_MARK,
         rustytext_core::constants::SCRIPT_MARK,
         rustytext_core::constants::SEARCHER_MARK,
+        rustytext_core::constants::APP_MARK,
     ] {
         if let Some(id) = action.strip_prefix(mark) {
             return id.to_string();
@@ -2598,9 +2684,11 @@ mod tests {
         assert!(cases.iter().any(|c| c.group == "内置类型"));
         assert!(cases.iter().any(|c| c.group == "自然语言"));
         assert!(cases.iter().any(|c| c.group == "编程语言"));
-        assert!(cases
-            .iter()
-            .any(|c| c.group == "扩展" && c.value == "editor_jump_location"));
+        let editor_jump_enabled = crate::editor_jump::installed().is_some_and(|info| info.enabled);
+        assert_eq!(
+            cases.iter().any(|c| c.group == "扩展" && c.value == "editor_jump_location"),
+            editor_jump_enabled
+        );
         let custom: Vec<&str> = cases
             .iter()
             .filter(|c| c.group == "自定义识别")
@@ -2613,9 +2701,10 @@ mod tests {
 
         let actions = action_choices(&cfg);
         assert!(actions.iter().any(|c| c.group == "内置动作"));
-        assert!(actions
-            .iter()
-            .any(|c| c.group == "扩展" && c.value == crate::editor_jump::ACTION));
+        assert_eq!(
+            actions.iter().any(|c| c.group == "扩展" && c.value == crate::editor_jump::ACTION),
+            editor_jump_enabled
+        );
         assert!(actions
             .iter()
             .any(|c| c.group == "AI 对话" && c.value == "prompt-p1"));

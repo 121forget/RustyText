@@ -254,6 +254,12 @@ fn rule_support(
         } else {
             reasons.push(format!("引用的搜索 '{id}' 不存在"));
         }
+    } else if let Some(id) = action.strip_prefix(crate::constants::APP_MARK) {
+        if config.apps.iter().any(|app| app.id == id) {
+            // Application jump is executed by the native platform layer.
+        } else {
+            reasons.push(format!("引用的应用跳转 '{id}' 不存在"));
+        }
     } else {
         reasons.push(format!("不支持的动作 '{action}'，规则已保留"));
     }

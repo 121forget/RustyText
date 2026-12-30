@@ -31,6 +31,13 @@ RustyText is a native Windows text-selection toolbar rewritten and extended from
 
 ## Recent Updates
 
+### v0.6.0
+
+- **Application jump actions** — Configure a separate app-jump action, choose an installed app, set launch arguments and a working directory, or activate an already-running window. Launch arguments support selected text and clipboard tokens, and each app action can set its own default output mode.
+- **Action group icons** — Set a built-in or custom icon independently for every item inside an action group.
+- **Popup insertion target** — With a result popup pinned, click another app's input field before choosing Insert to send the result to that window.
+- **Contact** — The About page now shows the RustyText QQ group QR code and can copy the group number.
+
 ### v0.5.4
 
 - **Script result popup** — Script actions support “Popup” and “Popup + Copy” from the selection toolbar and quiet keyboard shortcuts. The shared result window supports copying, pinning, inserting, and viewing the source text. It uses the configured corner radius, opacity, and font size. The Text Statistics action package defaults to popup output when imported.
@@ -115,7 +122,7 @@ Ask questions about selected text, paragraphs, or code. The result window stream
 
 ## Installation
 
-Download the latest `RustyText-0.5.4-setup.exe` from [Releases](https://github.com/121forget/RustyText/releases) and run the installer. You can launch RustyText directly from the final installer page.
+Download the latest `RustyText-0.6.0-setup.exe` from [Releases](https://github.com/121forget/RustyText/releases) and run the installer. You can launch RustyText directly from the final installer page.
 
 ## Relationship with TextGO
 

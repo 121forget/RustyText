@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustytext_core::ai as core_ai;
-use rustytext_core::constants::{LONG_PRESS_SHORTCUT, PROMPT_MARK, SCRIPT_MARK, SEARCHER_MARK};
+use rustytext_core::constants::{APP_MARK, LONG_PRESS_SHORTCUT, PROMPT_MARK, SCRIPT_MARK, SEARCHER_MARK};
 use rustytext_core::executor::{
-    decide_output, plan_rule_action, ActionPlan, ActionPlanError, OutputDecision,
+    decide_output, plan_app_jump, plan_rule_action, ActionPlan, ActionPlanError, OutputDecision,
 };
 use rustytext_core::gesture::Point;
 use rustytext_core::history as core_history;
@@ -80,6 +80,18 @@ pub trait ActionOps: Send {
     /// Sends Ctrl+V to the foreground window (paste action).
     fn send_paste(&mut self) -> Result<(), String>;
     fn open_target(&mut self, target: &str) -> Result<(), String>;
+    fn launch_app(
+        &mut self,
+        target: &str,
+        args: Option<&str>,
+        working_dir: Option<&str>,
+    ) -> Result<(), String> {
+        let _ = (target, args, working_dir);
+        Err("app_launch_not_supported".into())
+    }
+    fn activate_app(&mut self, _target: &str) -> Result<(), platform::AppActivationError> {
+        Err(platform::AppActivationError::WindowNotFound)
+    }
     /// Open a target in a chosen browser; empty `browser` means system default.
     fn open_target_in_browser(&mut self, target: &str, browser: &str) -> Result<(), String> {
         let _ = browser;
@@ -109,6 +121,19 @@ impl ActionOps for PlatformOps {
         } else {
             Err("ShellExecuteW failed".into())
         }
+    }
+
+    fn launch_app(
+        &mut self,
+        target: &str,
+        args: Option<&str>,
+        working_dir: Option<&str>,
+    ) -> Result<(), String> {
+        platform::launch_app(target, args, working_dir)
+    }
+
+    fn activate_app(&mut self, target: &str) -> Result<(), platform::AppActivationError> {
+        platform::activate_app(target)
     }
 
     fn open_target_in_browser(&mut self, target: &str, browser: &str) -> Result<(), String> {
@@ -200,6 +225,27 @@ impl ActionError {
         Self {
             code: "script_not_found",
             message: "未找到对应的脚本配置",
+        }
+    }
+
+    fn app_not_found() -> Self {
+        Self {
+            code: "app_not_found",
+            message: "目标应用配置不存在或已失效，请重新选择",
+        }
+    }
+
+    fn app_path_missing() -> Self {
+        Self {
+            code: "app_path_missing",
+            message: "应用路径不存在，可能已卸载或移动",
+        }
+    }
+
+    fn app_launch_failed() -> Self {
+        Self {
+            code: "app_launch_failed",
+            message: "无法启动目标应用",
         }
     }
 
@@ -495,6 +541,10 @@ pub fn execute_rule_action_with(
     }
     let is_prompt = action.starts_with(PROMPT_MARK);
     let is_script = action.starts_with(SCRIPT_MARK);
+    let app_needs_clipboard = action
+        .strip_prefix(APP_MARK)
+        .and_then(|id| config.apps.iter().find(|app| app.id == id))
+        .is_some_and(|app| !app.existing_window_only && app.args_template.contains("{{clipboard}}"));
     let wants_history = rule.history == Some(true);
     let searcher_needs_clipboard = action
         .strip_prefix(SEARCHER_MARK)
@@ -502,7 +552,7 @@ pub fn execute_rule_action_with(
         .is_some_and(|searcher| searcher.url.contains("{{clipboard}}"));
     // Reference `execute` reads the clipboard once per action and stores it in
     // the Entry; scripts/prompts always need it, as do history entries.
-    let clipboard = if is_prompt || is_script || wants_history || searcher_needs_clipboard {
+    let clipboard = if is_prompt || is_script || wants_history || searcher_needs_clipboard || app_needs_clipboard {
         ops.get_clipboard_text()
     } else {
         String::new()
@@ -512,7 +562,7 @@ pub fn execute_rule_action_with(
     if rustytext_core::extensions::is_action(action) {
         let (label, output) = crate::third_party_extensions::transform(action, selection)
             .ok_or_else(extension_unavailable)?;
-        let report = deliver_extension_output(rule, &output, ops)?;
+        let report = deliver_text_output(decide_output(rule, &output), &output, ops)?;
         if wants_history {
             let mut history_entry = entry;
             history_entry.action_type = Some(ActionType::Builtin);
@@ -621,6 +671,74 @@ pub fn execute_rule_action_with(
         };
     }
 
+    if let Some(id) = action.strip_prefix(APP_MARK) {
+        if rule.preview == Some(true) {
+            return Err(ActionError::preview_not_supported());
+        }
+        let app = config
+            .apps
+            .iter()
+            .find(|app| app.id == id)
+            .ok_or_else(ActionError::app_not_found)?;
+        let target = app.target.trim();
+        if target.is_empty()
+            || (!target.starts_with("shell:")
+                && std::path::Path::new(target).extension().is_some()
+                && !std::path::Path::new(target).is_file())
+        {
+            return Err(ActionError::app_path_missing());
+        }
+        let args;
+        let output = if app.existing_window_only {
+            ops.activate_app(target).map_err(|error| match error {
+                platform::AppActivationError::WindowNotFound => ActionError {
+                    code: "app_window_not_found",
+                    message: "找不到目标应用的窗口，请确认应用已打开且路径正确",
+                },
+                platform::AppActivationError::AmbiguousHiddenWindows => ActionError {
+                    code: "app_window_ambiguous",
+                    message: "无法确定目标窗口，请先从系统托盘打开应用",
+                },
+                platform::AppActivationError::FocusFailed => ActionError {
+                    code: "app_window_focus_failed",
+                    message: "已找到目标窗口，但无法切换到前台",
+                },
+            })?;
+            selection
+        } else {
+            (args, _) = plan_app_jump(app, selection, &clipboard);
+            ops.launch_app(
+                target,
+                (!args.is_empty()).then_some(args.as_str()),
+                app.working_dir.as_deref(),
+            )
+            .map_err(|_| ActionError::app_launch_failed())?;
+            if app.args_template.is_empty() {
+                selection
+            } else {
+                &args
+            }
+        };
+        if wants_history {
+            let mut history_entry = entry;
+            history_entry.action_type = Some(ActionType::Builtin);
+            history_entry.action_label = Some(app.id.clone());
+            history_entry.result = Some(output.to_owned());
+            record_history(services.history, history_entry);
+        }
+        let decision = rustytext_core::executor::decide_output_with_default(
+            rule,
+            app.output_mode,
+            app.clipboard,
+            output,
+        );
+        let mut report = deliver_text_output(decision, output, ops)?;
+        if let Some(text) = &mut report.popup_text {
+            *text = selection.to_owned();
+        }
+        return Ok(report);
+    }
+
     let (report, result_text) = run_rule_action_inner(rule, selection, &clipboard, config, ops)?;
     if wants_history {
         let is_searcher = action.starts_with(SEARCHER_MARK);
@@ -648,12 +766,12 @@ fn extension_unavailable() -> ActionError {
     }
 }
 
-fn deliver_extension_output(
-    rule: &Rule,
+fn deliver_text_output(
+    decision: OutputDecision,
     output: &str,
     ops: &mut dyn ActionOps,
 ) -> Result<ActionReport, ActionError> {
-    let (copy, popup, replace) = match decide_output(rule, output) {
+    let (copy, popup, replace) = match decision {
         OutputDecision::Copy { .. } => (true, false, false),
         OutputDecision::Popup { copy_on_popup } => (copy_on_popup, true, false),
         OutputDecision::Replace { .. } => (true, false, true),
@@ -1135,9 +1253,27 @@ mod tests {
         fail_open: bool,
         clipboard_reads: usize,
         pastes: Arc<AtomicUsize>,
+        launched: Vec<(String, Option<String>)>,
+        activated: Vec<String>,
+        activation_error: Option<platform::AppActivationError>,
     }
 
     impl ActionOps for MockOps {
+        fn activate_app(&mut self, target: &str) -> Result<(), platform::AppActivationError> {
+            self.activated.push(target.to_owned());
+            self.activation_error.map_or(Ok(()), Err)
+        }
+
+        fn launch_app(
+            &mut self,
+            target: &str,
+            args: Option<&str>,
+            _working_dir: Option<&str>,
+        ) -> Result<(), String> {
+            self.launched.push((target.to_owned(), args.map(str::to_owned)));
+            Ok(())
+        }
+
         fn set_clipboard_text(&mut self, text: &str) -> Result<(), String> {
             if self.fail_clipboard {
                 return Err("denied".into());
@@ -1173,6 +1309,73 @@ mod tests {
                 .push((target.to_string(), browser.to_string()));
             Ok(())
         }
+    }
+
+    #[test]
+    fn app_jump_popup_displays_selection_while_copy_uses_expanded_text() {
+        let mut config = ConfigFile::default();
+        config.apps.push(rustytext_core::model::AppJump {
+            id: "demo".into(),
+            target: "example:open".into(),
+            args_template: "--query {{selection}}".into(),
+            ..Default::default()
+        });
+        let rule = Rule {
+            action: "app-demo".into(),
+            ..Default::default()
+        };
+        let mut ops = MockOps::default();
+        let run = |ops: &mut MockOps, config: &ConfigFile| {
+            execute_rule_action_with(&rule, "原始文本", config, ops, &ActionServices::default())
+        };
+        let report = run(&mut ops, &config).unwrap();
+        assert_eq!(report.popup_text.as_deref(), Some("原始文本"));
+        assert_eq!(ops.written, ["--query 原始文本"]);
+        assert_eq!(ops.launched[0].1.as_deref(), Some("--query 原始文本"));
+
+        config.apps[0].args_template.clear();
+        let report = run(&mut ops, &config).unwrap();
+        assert_eq!(report.popup_text.as_deref(), Some("原始文本"));
+        assert_eq!(ops.written[1], "原始文本");
+        assert!(ops.launched[1].1.is_none());
+
+        config.apps[0].output_mode = Some(rustytext_core::model::OutputMode::Popup);
+        let report = run(&mut ops, &config).unwrap();
+        assert_eq!(report.popup_text.as_deref(), Some("原始文本"));
+        assert!(!report.copied);
+        assert_eq!(ops.written.len(), 2);
+
+        let silent_rule = Rule {
+            clipboard: Some(false),
+            ..rule.clone()
+        };
+        let report = execute_rule_action_with(
+            &silent_rule,
+            "原始文本",
+            &config,
+            &mut ops,
+            &ActionServices::default(),
+        )
+        .unwrap();
+        assert!(report.popup_text.is_none());
+        assert!(!report.copied);
+        assert_eq!(ops.written.len(), 2);
+
+        config.apps[0].output_mode = None;
+        config.apps[0].existing_window_only = true;
+        config.apps[0].args_template = "--query {{clipboard}}".into();
+        let mut ops = MockOps::default();
+        let report = run(&mut ops, &config).unwrap();
+        assert_eq!(ops.activated, ["example:open"]);
+        assert!(ops.launched.is_empty());
+        assert_eq!(ops.clipboard_reads, 0);
+        assert_eq!(report.popup_text.as_deref(), Some("原始文本"));
+        assert_eq!(ops.written, ["原始文本"]);
+
+        ops.activation_error = Some(platform::AppActivationError::WindowNotFound);
+        assert_eq!(run(&mut ops, &config).unwrap_err().code, "app_window_not_found");
+        assert!(ops.launched.is_empty());
+        assert_eq!(ops.written, ["原始文本"]);
     }
 
     fn base_config(mode: ExecutionMode, rules: Vec<Rule>) -> ConfigFile {

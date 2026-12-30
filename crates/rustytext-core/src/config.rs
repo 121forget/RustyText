@@ -3,7 +3,7 @@
 //! own identifier; it never reads or rewrites the original/Lite `.settings.dat`.
 
 use crate::constants::{
-    validate_icon_id, ACTION_GROUP_MAX, ACTION_GROUP_NAME_MAX, GROUP_ACTIONS_MAX, GROUP_MARK,
+    validate_icon_id, ACTION_GROUP_MAX, ACTION_GROUP_NAME_MAX, APP_MARK, GROUP_ACTIONS_MAX, GROUP_MARK,
     LLM_PROVIDERS, MODEL_MARK, POPUP_CORNER_RADIUS_MAX, POPUP_CORNER_RADIUS_MIN,
     POPUP_FONT_SIZE_MAX, POPUP_FONT_SIZE_MIN, POPUP_OPACITY_MAX, POPUP_OPACITY_MIN, PREDICATE_MARK,
     PROMPT_MARK, REGEXP_MARK, SCRIPT_MARK, SEARCHER_BROWSER_MAX, SEARCHER_MARK,
@@ -139,6 +139,15 @@ fn action_is_known(config: &ConfigFile, action: &str) -> Result<(), String> {
             Ok(())
         } else {
             Err(format!("searcher '{id}' is not defined"))
+        };
+    }
+    if let Some(id) = action.strip_prefix(APP_MARK) {
+        return if id.is_empty() {
+            Err("app reference is empty".into())
+        } else if config.apps.iter().any(|app| app.id == id) {
+            Ok(())
+        } else {
+            Err(format!("app '{id}' is not defined"))
         };
     }
     Err(format!("unknown action '{action}'"))
@@ -332,6 +341,27 @@ pub fn validate_config(config: &ConfigFile) -> Vec<ValidationIssue> {
                     format!("searchers[{index}].browser"),
                     "browser contains invalid control characters".to_string(),
                 ));
+            }
+        }
+    }
+
+    let mut seen_apps = std::collections::BTreeSet::new();
+    for (index, app) in config.apps.iter().enumerate() {
+        let base = format!("apps[{index}]");
+        if app.id.trim().is_empty() {
+            issues.push(ValidationIssue::new(format!("{base}.id"), "应用标识不能为空"));
+        } else if !seen_apps.insert(app.id.as_str()) {
+            issues.push(ValidationIssue::new(
+                format!("{base}.id"),
+                format!("duplicate app id '{}'", app.id),
+            ));
+        }
+        if app.target.trim().is_empty() {
+            issues.push(ValidationIssue::new(format!("{base}.target"), "应用目标不能为空"));
+        }
+        if let Some(icon) = app.icon.as_deref() {
+            if let Err(message) = validate_icon_id(icon) {
+                issues.push(ValidationIssue::new(format!("{base}.icon"), message));
             }
         }
     }
