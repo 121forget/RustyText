@@ -212,7 +212,6 @@ enum ToggleTarget {
     ToolbarAutoHide,
     PopupLineWrapping,
     UnifiedCornerRadius,
-    AppJumpExistingWindow(usize),
 }
 
 struct SettingsView {
@@ -1242,11 +1241,6 @@ impl SettingsView {
             ToggleTarget::PopupLineWrapping => s.popup_line_wrapping = !s.popup_line_wrapping,
             ToggleTarget::UnifiedCornerRadius => {
                 s.use_unified_corner_radius = !s.use_unified_corner_radius;
-            }
-            ToggleTarget::AppJumpExistingWindow(index) => {
-                if let Some(app) = self.draft.apps.get_mut(index) {
-                    app.existing_window_only = !app.existing_window_only;
-                }
             }
         }
         self.issues.clear();
@@ -6164,19 +6158,8 @@ impl SettingsView {
                 .when(self.app_jump_picker_open, |panel| {
                     panel.child(self.installed_apps_panel(Some(index), cx))
                 })
-                .child(self.toggle_control(
-                    "app-jump-existing-window",
-                    "仅切换到已打开的窗口",
-                    self.draft.apps[index].existing_window_only,
-                    ToggleTarget::AppJumpExistingWindow(index),
-                    cx,
-                ))
-                .when(self.draft.apps[index].existing_window_only, |panel| {
-                    panel.child(self.hint("按目标程序路径查找窗口。复制和弹窗使用划选原文。"))
-                })
-                .when(!self.draft.apps[index].existing_window_only, |panel| {
-                    panel.child(self.field_block(&field("args_template")))
-                })
+                .child(self.hint("优先切换到已打开的窗口或唤起托盘应用。找不到可切换的窗口时，按下方参数启动应用。"))
+                .child(self.field_block(&field("args_template")))
                 .child(self.default_output_row(tab, index, cx)),
             _ => unreachable!(),
         }

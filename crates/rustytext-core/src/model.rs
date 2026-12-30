@@ -309,8 +309,6 @@ pub struct AppJump {
     pub icon: Option<String>,
     #[serde(default)]
     pub target: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub existing_window_only: bool,
     #[serde(default)]
     pub args_template: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

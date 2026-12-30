@@ -31,6 +31,10 @@ RustyText 是在 **TextGO** 基础上重写和扩展的 Windows 原生划词工�
 
 ## 近期版本更新
 
+### v0.6.1
+
+- **应用跳转**　移除「仅切换到已打开的窗口」开关，改为自动切换到现有窗口或唤起托盘应用。找不到可用窗口时会启动应用，已有动作无需重新设置。
+
 ### v0.6.0
 
 - **应用跳转动作**　新增独立的应用跳转设置，可从已安装应用列表选择目标，填写启动参数和工作目录，或切换到已运行应用的窗口。支持将选中文本或剪贴板内容填入启动参数，并可为动作设置默认输出方式。
@@ -122,7 +126,7 @@ RustyText 是在 **TextGO** 基础上重写和扩展的 Windows 原生划词工�
 
 ## 安装
 
-从 [Releases](https://github.com/121forget/RustyText/releases) 下载最新的 `RustyText-0.6.0-setup.exe` 运行安装。安装完成后可在最后一步直接启动 RustyText。
+从 [Releases](https://github.com/121forget/RustyText/releases) 下载最新的 `RustyText-0.6.1-setup.exe` 运行安装。安装完成后可在最后一步直接启动 RustyText。
 
 ## 与 TextGO 的关系
 
