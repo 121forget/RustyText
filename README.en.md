@@ -17,15 +17,37 @@
 
 <p align="center"><a href="README.md">简体中文</a> | <b>English</b></p>
 
-<p align="center"><a href="https://rustytext.pages.dev/">Website &amp; Action Library</a></p>
+<p align="center"><a href="https://rustytext.pages.dev/">Website &amp; Action Library</a> | <a href="https://rustytext.pages.dev/qq-group.png" title="Open the QQ group QR code">QQ group: 1139667225</a></p>
 
-RustyText is a native Windows text-selection toolbar rewritten and extended from **TextGO**. Select some text to translate it, search the web, transform text, or run custom actions.
+<p align="center">
+  <img src="assets/readme/demo-translate.gif" width="820" alt="Select an English paragraph, the toolbar appears, click Translate, and the result streams into a popup">
+</p>
+<p align="center"><sub>01 · Translate: select an English paragraph, click "Translate", and the result streams into a popup</sub></p>
+
+RustyText is a native Windows text-selection toolbar rewritten and extended from **TextGO**. Select some text to translate it, search the web, open links, convert naming styles, or run custom actions.
+
+## Demo
+
+Real recordings of built-in actions and action library scenarios (the number identifies the action):
+
+| 02 · Bilingual translation | 03 · Jump to editor |
+| --- | --- |
+| <img src="assets/readme/demo-bilingual.gif" width="390" alt="Select a Chinese paragraph and it is translated into English automatically"> | <img src="assets/readme/demo-editor-jump.gif" width="390" alt="Select editor_jump.rs:381 to jump to that line in the editor"> |
+| With Chinese and English configured, the translation direction follows the selected text | Select `file:line` to open the matching editor at that line (requires the "Jump to editor" extension) |
+| **04 · Open link** | **05 · Platform search** |
+| <img src="assets/readme/demo-open-link.gif" width="390" alt="Select a GitHub link and click Open link"> | <img src="assets/readme/demo-search.gif" width="390" alt="Select a keyword and choose a platform search action"> |
+| Select a link and click "Open link" to open it in the default browser | Select a keyword to use the default search, or platform actions such as Zhihu or Bilibili (platform actions must be installed from the action library) |
+| **06 · Local file search** | **07 · Naming conversion** |
+| <img src="assets/readme/demo-local-search.gif" width="390" alt="Select a keyword and search local files with File Explorer"> | <img src="assets/readme/demo-naming.gif" width="390" alt="Select a variable name and convert it to camelCase, replacing the selection"> |
+| Select a keyword and search local files with File Explorer (requires the "Search with File Explorer" script from the action library) | Select a variable name and use built-in actions such as camelCase or snake_case; the result replaces the selection directly |
 
 ## Highlights
 
 - **Native and lightweight**: the tray, selection monitoring, and toolbar are built with Rust and Win32. The settings window opens on demand and releases its UI resources when closed, so no WebView2 needs to run in the background. In our Windows testing, background memory usage is about **5 MB** with settings closed and around **50+ MB** while settings are open.
+- **Everyday actions built in**: translate, bilingual translation, open links, web search, camelCase / PascalCase / snake_case / CONSTANT_CASE naming conversions, text and regex processing — all ready out of the box, with results able to replace the selection directly. Platform searches, local file search, and editor jumps are available through the action library and extensions.
+- **Action groups**: keep several common actions in one group. Clicking the group in the toolbar opens a secondary panel anchored to that button, and right-clicking runs the first action in the group directly; each item can set its own icon and output mode (copy, popup, direct replace, and so on).
+- **Application jump**: send selected text straight to a chosen app — switch to its existing window when it is running, or bring it back from the tray or launch it when it is not.
 - **Flexible recognition and actions**: supports mouse drag, double-click, triple-click, Shift + click, and custom keyboard shortcuts. Each shortcut can be configured with its own recognition rules and actions.
-- **Rich built-in capabilities**: text and naming conversions, regular expressions, scripts, web search, LaTeX to OMML, AI actions, and installable third-party extensions.
 - **Fullscreen and scenario handling**: automatically pauses selection while a fullscreen application is active and resumes when leaving fullscreen, reducing accidental triggers in games, videos, and presentations. Also handles lock screen and sleep transitions.
 - **Isolated data and security**: uses its own application identity, config directory, and installation directory, separate from TextGO, and never overwrites TextGO files or settings. API keys are encrypted with Windows DPAPI, and config exports exclude secrets by default.
 
