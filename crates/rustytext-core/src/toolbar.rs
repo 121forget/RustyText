@@ -209,6 +209,21 @@ pub fn plan_delivery_with_extra(
     support: &dyn MatcherSupport,
     extra: Option<ToolbarEntry>,
 ) -> DeliveryPlan {
+    plan_delivery_with_policy(config, shortcut, selection, app_id, support, extra, false)
+}
+
+/// Like [`plan_delivery_with_extra`] but `force_toolbar` ignores the group's
+/// `ExecutionMode` and always plans a click-only toolbar. Used for OCR text
+/// selections, where releasing the mouse must never auto-execute a rule.
+pub fn plan_delivery_with_policy(
+    config: &ConfigFile,
+    shortcut: &str,
+    selection: &str,
+    app_id: &str,
+    support: &dyn MatcherSupport,
+    extra: Option<ToolbarEntry>,
+    force_toolbar: bool,
+) -> DeliveryPlan {
     let fallback = crate::model::Shortcut::default();
     let group = match config.shortcuts.get(shortcut) {
         Some(group) => group,
@@ -218,14 +233,19 @@ pub fn plan_delivery_with_extra(
     if group.disabled {
         return DeliveryPlan::Skip(DeliverySkip::ShortcutDisabled);
     }
-    if group.rules.is_empty() && (extra.is_none() || group.mode != ExecutionMode::Toolbar) {
+    let mode = if force_toolbar {
+        ExecutionMode::Toolbar
+    } else {
+        group.mode
+    };
+    if group.rules.is_empty() && (extra.is_none() || mode != ExecutionMode::Toolbar) {
         return DeliveryPlan::Skip(DeliverySkip::NoRules);
     }
     if crate::js::js_trim(selection).is_empty() {
         return DeliveryPlan::Skip(DeliverySkip::EmptySelection);
     }
 
-    match group.mode {
+    match mode {
         ExecutionMode::Toolbar => {
             let matched = match_all(selection, &group.rules, app_id, config, support);
             if matched.is_empty() && extra.is_none() {

@@ -253,6 +253,9 @@ struct WindowState {
     /// the selection's source window and follows input windows clicked while
     /// this popup is open.
     insert_target_window: Cell<Option<isize>>,
+    /// Delivery policy guard: false disables the insert (paste back) path so
+    /// read-only sources (OCR) cannot write into the origin window.
+    write_back: Cell<bool>,
     /// True for a built-in text result (no AI session or follow-up composer).
     plain: Cell<bool>,
     /// True for a translation popup, where the target language stays switchable
@@ -1072,6 +1075,10 @@ impl WindowState {
     /// the clipboard. The result stays on the clipboard so a delayed paste
     /// cannot read restored contents.
     fn insert_result(&self, hwnd: HWND) {
+        if !self.write_back.get() {
+            unsafe { set_text(GetDlgItem(hwnd, STATUS), "当前结果为只读，不支持插入") };
+            return;
+        }
         let text = self.copy_text.borrow().clone();
         if text.is_empty() {
             return;
@@ -1149,6 +1156,7 @@ impl ResultPopup {
         history: Option<Arc<HistoryHandle>>,
         source_window: Option<isize>,
         rerun: Option<RerunHook>,
+        write_back: bool,
     ) -> Result<Self, String> {
         let source_window = source_window.or_else(crate::platform::foreground_window);
         let instance = register_class()?;
@@ -1209,6 +1217,7 @@ impl ResultPopup {
             session_id: Cell::new(session_id),
             pending: RefCell::new(pending),
             insert_target_window: Cell::new(source_window),
+            write_back: Cell::new(write_back),
             plain: Cell::new(plain),
             translation: Cell::new(translation),
             translation_started: Cell::new(false),
@@ -3405,6 +3414,8 @@ mod tests {
             None,
             None,
             Some(rerun),
+            true,
+
         )
         .unwrap();
         assert_eq!(popup.test_source_text(), "初始原文");
@@ -3501,6 +3512,8 @@ mod tests {
             None,
             None,
             None,
+            true,
+
         )
         .unwrap();
 
@@ -3586,6 +3599,8 @@ mod tests {
             None,
             None,
             None,
+            true,
+
         )
         .unwrap();
         assert_ne!(
@@ -3677,6 +3692,7 @@ mod tests {
             None,
             None,
             None,
+            true,
         )
         .unwrap();
         assert_eq!(brush_color(popup.data.panel), colorref(0xf3f4f6));
@@ -3814,6 +3830,8 @@ mod tests {
             None,
             None,
             None,
+            true,
+
         )
         .unwrap();
         if unsafe { IsWindowVisible(popup.test_hwnd()) } == 0 {

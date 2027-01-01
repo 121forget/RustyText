@@ -31,8 +31,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_C, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU,
-    VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, VK_C, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, SetWindowsHookExW,
@@ -442,7 +442,9 @@ pub fn reload_config(config: &ConfigFile) -> Option<usize> {
     Some(keyboard_shortcuts)
 }
 
-fn clock_now_ms() -> u64 {
+/// Milliseconds since the process-wide clock origin; shared with the OCR
+/// delivery path so queue timestamps stay comparable.
+pub fn clock_now_ms() -> u64 {
     let origin = CLOCK_ORIGIN.get_or_init(Instant::now);
     origin.elapsed().as_millis().min(u64::MAX as u128) as u64
 }
@@ -462,6 +464,18 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
+fn ocr_fallback_modifiers_match(expected: u32) -> bool {
+    let down = |vk: u16| unsafe { (GetAsyncKeyState(i32::from(vk)) as u16 & 0x8000) != 0 };
+    let actual = (if down(VK_LWIN.0) || down(VK_RWIN.0) {
+        MOD_META
+    } else {
+        0
+    }) | (if down(VK_CONTROL.0) { MOD_CONTROL } else { 0 })
+        | (if down(VK_MENU.0) { MOD_ALT } else { 0 })
+        | (if down(VK_SHIFT.0) { MOD_SHIFT } else { 0 });
+    u32::from(actual) == expected
+}
+
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam.0 != 0 {
         let _ = std::panic::catch_unwind(|| {
@@ -478,6 +492,10 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             let vk = info.vkCode;
             let extra_info = info.dwExtraInfo;
             let now = clock_now_ms();
+            let (fb_vk, fb_mods) = crate::ocr::fallback_hotkey();
+            if is_down && fb_vk != 0 && vk == fb_vk && ocr_fallback_modifiers_match(fb_mods) {
+                crate::ocr::request_trigger();
+            }
             with_runtime(|rt| rt.on_key_message(vk, is_down, extra_info, now));
         });
     }

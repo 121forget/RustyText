@@ -19,6 +19,7 @@ pub mod llm;
 pub mod location;
 pub mod matcher;
 pub mod model;
+pub mod ocr;
 pub mod queue;
 pub mod script;
 pub mod secrets;

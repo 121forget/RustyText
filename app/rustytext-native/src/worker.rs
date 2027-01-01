@@ -105,19 +105,32 @@ impl Drop for SuspendGuard<'_> {
     }
 }
 
-/// What triggered a selection request: a mouse gesture or a global keyboard
-/// shortcut name (e.g. `Control+Shift+KeyS`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What triggered a selection request: a mouse gesture, a global keyboard
+/// shortcut name (e.g. `Control+Shift+KeyS`), or an already-recognized OCR
+/// selection coming from the in-place text layer.
+#[derive(Clone, Debug, PartialEq)]
 pub enum TriggerKind {
     Gesture(GestureKind),
     Shortcut(String),
+    Ocr(Box<OcrSelectionRequest>),
+}
+
+/// Read-only delivery raised by the OCR text layer. Carries the recognized
+/// text and screen geometry; no capture or foreground comparison is done.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OcrSelectionRequest {
+    pub session_id: u64,
+    pub text: String,
+    pub bounds: SelectionBounds,
+    pub trigger_pos: Point,
+    pub source_app: Option<String>,
 }
 
 impl TriggerKind {
     pub fn gesture(&self) -> Option<GestureKind> {
         match self {
             Self::Gesture(kind) => Some(*kind),
-            Self::Shortcut(_) => None,
+            Self::Shortcut(_) | Self::Ocr(_) => None,
         }
     }
 
@@ -125,6 +138,7 @@ impl TriggerKind {
         match self {
             Self::Gesture(kind) => kind.shortcut().to_string(),
             Self::Shortcut(name) => name.clone(),
+            Self::Ocr(_) => "MouseClick+MouseMove".to_string(),
         }
     }
 
@@ -383,6 +397,19 @@ impl PipelineShared {
         )
     }
 
+    /// Enqueues a completed OCR text selection. The worker skips capture and
+    /// foreground checks and delivers it straight to the action sink; the
+    /// generation keeps stale OCR selections from replacing newer ones.
+    pub fn submit_ocr_selection(&self, request: OcrSelectionRequest, now_ms: u64) -> u64 {
+        let trigger_pos = request.trigger_pos;
+        self.enqueue(
+            TriggerKind::Ocr(Box::new(request)),
+            None,
+            trigger_pos,
+            now_ms,
+        )
+    }
+
     /// Invalidates any in-flight or queued request (disable, modal open, hide).
     pub fn cancel(&self) {
         self.latest_generation.fetch_add(1, Ordering::SeqCst);
@@ -395,6 +422,36 @@ impl PipelineShared {
 
     pub fn snapshot(&self) -> StatsSnapshot {
         self.stats.snapshot()
+    }
+}
+
+/// How the delivery is allowed to act on the system.
+///
+/// Normal UI Automation / clipboard selections keep both flags enabled. The
+/// OCR text layer cannot write back into any window: releasing a drag there
+/// means "pick an action", and the screen may show a pasted image rather than
+/// an editable text field. It also forces the toolbar (no quiet auto-run).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeliveryPolicy {
+    pub write_back: bool,
+    pub allow_quiet: bool,
+}
+
+impl Default for DeliveryPolicy {
+    fn default() -> Self {
+        Self {
+            write_back: true,
+            allow_quiet: true,
+        }
+    }
+}
+
+impl DeliveryPolicy {
+    pub const fn ocr() -> Self {
+        Self {
+            write_back: false,
+            allow_quiet: false,
+        }
     }
 }
 
@@ -417,6 +474,15 @@ pub struct DeliveredSelection {
     pub source_app: Option<String>,
     pub elapsed_ms: u64,
     pub total_ms: u64,
+    pub policy: DeliveryPolicy,
+    /// Set when this delivery came from the OCR text layer.
+    pub ocr_session: Option<u64>,
+}
+
+impl DeliveredSelection {
+    pub fn is_ocr(&self) -> bool {
+        self.ocr_session.is_some() || self.source == SelectionSource::Ocr
+    }
 }
 
 /// Log-safe capture failure delivered by the worker.
@@ -640,6 +706,33 @@ pub fn process_job(
         ));
         return;
     }
+    // OCR selections already carry recognized text and screen geometry. They
+    // skip capture and the foreground-equality check, but still honour the
+    // master disable switch and generation ordering.
+    if let TriggerKind::Ocr(ocr) = &job.trigger {
+        if !shared.flags.is_enabled() {
+            stats.discarded_disabled.fetch_add(1, Ordering::Relaxed);
+            crate::log_event("job discarded reason=disabled_or_ui_paused");
+            return;
+        }
+        stats.delivered.fetch_add(1, Ordering::Relaxed);
+        sink.deliver(DeliveredSelection {
+            generation: job.generation,
+            kind: None,
+            shortcut: job.trigger.shortcut_name(),
+            text: ocr.text.clone(),
+            bounds: Some(ocr.bounds),
+            trigger_pos: ocr.trigger_pos,
+            source: SelectionSource::Ocr,
+            source_window: None,
+            source_app: ocr.source_app.clone(),
+            elapsed_ms: 0,
+            total_ms: 0,
+            policy: DeliveryPolicy::ocr(),
+            ocr_session: Some(ocr.session_id),
+        });
+        return;
+    }
     if !shared.flags.capture_allowed() {
         stats.discarded_disabled.fetch_add(1, Ordering::Relaxed);
         crate::log_event("job discarded reason=disabled_or_ui_paused");
@@ -761,6 +854,8 @@ pub fn process_job(
                 source_app: selection.source_app,
                 elapsed_ms: selection.elapsed_ms,
                 total_ms,
+                policy: DeliveryPolicy::default(),
+                ocr_session: None,
             });
         }
         Err(err) => {

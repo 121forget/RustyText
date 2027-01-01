@@ -339,6 +339,8 @@ struct ToolbarWindowState {
     shortcut: String,
     source_window: Option<isize>,
     _source_app: Option<String>,
+    write_back: bool,
+    ocr_session: Option<u64>,
     result_popup: Option<crate::result_popup::ResultPopup>,
     pinned_results: Vec<crate::result_popup::ResultPopup>,
     items: Vec<ToolbarEntry>,
@@ -479,6 +481,8 @@ impl ToolbarController {
             shortcut: String::new(),
             source_window: None,
             _source_app: None,
+            write_back: true,
+            ocr_session: None,
             result_popup: None,
             pinned_results: Vec::new(),
             items: Vec::new(),
@@ -703,6 +707,8 @@ impl ToolbarController {
         state.shortcut = request.shortcut;
         state.source_window = request.source_window;
         state._source_app = request.source_app;
+        state.write_back = request.write_back;
+        state.ocr_session = request.ocr_session;
         state.items = request.entries;
         state.item_rects = rects;
         state.overflow = request.overflow;
@@ -735,6 +741,23 @@ impl ToolbarController {
         }
         if let Some(state) = self.state.as_mut() {
             hide_state(self.hwnd as HWND, state);
+        }
+    }
+
+    /// Hides the toolbar only when the visible request belongs to the given
+    /// OCR session. Called when that session's text layer closes.
+    pub fn hide_if_ocr_session(&mut self, session_id: u64) {
+        if self.hwnd == 0 {
+            return;
+        }
+        let matches = self
+            .state
+            .as_ref()
+            .is_some_and(|state| state.ocr_session == Some(session_id));
+        if matches {
+            if let Some(state) = self.state.as_mut() {
+                hide_state(self.hwnd as HWND, state);
+            }
         }
     }
 
@@ -2100,6 +2123,7 @@ fn open_result(
         state.history.clone(),
         state.source_window,
         rerun,
+        state.write_back,
     )?;
     state
         .pinned_results
@@ -2123,7 +2147,14 @@ unsafe fn execute_entry(hwnd: HWND, state: &mut ToolbarWindowState, entry: Toolb
     let selection = std::mem::take(&mut state.selection);
     let anchor = state.anchor;
     let origin = state.source_window.zip(state._source_app.clone());
+    let ocr_session = state.ocr_session;
     hide_state(hwnd, state);
+    if ocr_session.is_some() {
+        // The OCR overlay is a full-screen frozen window. Tear it down before
+        // running the action or opening the result popup so the output can
+        // never be covered by it.
+        crate::ocr::cancel_active_and_wait();
+    }
     if entry.rule.action == crate::editor_jump::ACTION {
         let config = state.config.load();
         if crate::editor_jump::start(selection, origin, config, Arc::clone(&state.stats)).is_err() {
@@ -2169,7 +2200,9 @@ unsafe fn execute_entry(hwnd: HWND, state: &mut ToolbarWindowState, entry: Toolb
                 ..
             } = report;
             if replace_text.is_some() {
-                if let Err(code) = crate::platform::paste_into_window(state.source_window) {
+                if !state.write_back {
+                    show_error_for_state(hwnd, state, "已复制到剪贴板（OCR 选区不直接替换）");
+                } else if let Err(code) = crate::platform::paste_into_window(state.source_window) {
                     crate::log_event(&format!("replace output failed code={code}"));
                     show_error_for_state(hwnd, state, "无法直接替换，结果已复制到剪贴板");
                     return;
@@ -2802,6 +2835,8 @@ mod tests {
                         ..Default::default()
                     })],
                     overflow: Vec::new(),
+                    ocr_session: None,
+                    write_back: true,
                 })
                 .unwrap();
             let rect = toolbar.state.as_ref().unwrap().item_rects[0];
@@ -3161,6 +3196,8 @@ mod tests {
             source_app: None,
             entries: vec![entry("复制")],
             overflow: Vec::new(),
+            ocr_session: None,
+            write_back: true,
         };
         assert_eq!(req.entries.len(), 1);
         assert_eq!(TOOLBAR_WINDOW_TITLE, "RustyText Toolbar");

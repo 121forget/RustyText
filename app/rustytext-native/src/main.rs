@@ -13,6 +13,9 @@ mod editor_jump;
 mod history;
 mod hooks;
 mod installed_apps;
+// OCR 组件处于 P0 实施中：probe/language_summary 等接口即将被探测与诊断使用。
+#[allow(dead_code)]
+mod ocr;
 mod platform;
 mod preset;
 mod result_popup;
@@ -56,6 +59,9 @@ use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+};
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD,
     NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
@@ -68,8 +74,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, IDC_ARROW, IDI_APPLICATION, IMAGE_ICON, LR_LOADFROMFILE, MB_ICONERROR, MB_OK,
     MSGF_MENU, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SMTO_ABORTIFHUNG,
     SW_RESTORE, SW_SHOWNORMAL, WM_APP, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_DRAWITEM,
-    WM_ENTERIDLE, WM_LBUTTONUP, WM_MEASUREITEM, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_THEMECHANGED, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+    WM_ENTERIDLE, WM_HOTKEY, WM_LBUTTONUP, WM_MEASUREITEM, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 const APP_NAME: &str = "RustyText";
@@ -92,6 +98,11 @@ const WM_TOOLBAR_EVENT: u32 = WM_APP + 2;
 /// Wake-up only: AI session state is pulled from the process-owned engine.
 const WM_AI_EVENT: u32 = WM_APP + 3;
 const WM_OPEN_SETTINGS: u32 = WM_APP + 4;
+/// OCR session wake-up: the tray loop starts (or restarts) the capture session.
+pub const WM_OCR_TRIGGER: u32 = WM_APP + 5;
+/// OCR hotkey re-registration request, posted from any thread and executed on
+/// the tray thread (RegisterHotKey must run on the window-owning thread).
+pub const WM_OCR_RELOAD_HOTKEY: u32 = WM_APP + 6;
 const COPYDATA_DEEPLINK: usize = 0x5254_0001;
 const MAX_DEEPLINK_IPC_BYTES: usize = 8192;
 
@@ -99,6 +110,10 @@ const CMD_OPEN_SETTINGS: u32 = 1001;
 const CMD_TOGGLE_ENABLED: u32 = 1002;
 const CMD_EXIT: u32 = 1003;
 const CMD_TOGGLE_FULLSCREEN_SAVING: u32 = 1004;
+/// Tray command: start the screenshot-to-text OCR session.
+const CMD_OCR_CAPTURE: u32 = 1008;
+/// `RegisterHotKey` id for the OCR capture shortcut on the tray window.
+pub const OCR_HOTKEY_ID: i32 = 1;
 const APPEARANCE_COMMANDS: [(u32, AppearanceMode, &str); 3] = [
     (1005, AppearanceMode::System, "主题 · 跟随系统"),
     (1006, AppearanceMode::Light, "主题 · 浅色"),
@@ -925,6 +940,8 @@ fn save_config_from_ui(mut config: ConfigFile) -> Result<(), String> {
                 .and_then(|runtime| runtime.reload(&state.config));
             Ok((reloaded, state.runtime.is_some()))
         })?;
+    // Outside the state lock: it takes the lock itself.
+    reload_ocr_hooks();
     append_log(
         &app_data_dir().join("native.log"),
         &format!(
@@ -951,6 +968,7 @@ fn request_exit() {
         if let Some(runtime) = state.runtime.as_ref() {
             runtime.cancel();
         }
+        crate::ocr::shutdown();
         if let Some(toolbar) = state.toolbar.as_mut() {
             toolbar.hide(toolbar::HideReason::Shutdown);
         }
@@ -1022,11 +1040,98 @@ pub(crate) fn apply_tray_appearance(mode: AppearanceMode) -> Result<(), String> 
     })
 }
 
+/// Thread-safe: asks the tray thread to re-register the OCR hotkey.
+pub fn post_ocr_reload() {
+    let hwnd = with_state(|state| state.tray_hwnd);
+    if hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(hwnd as HWND, WM_OCR_RELOAD_HOTKEY, 0, 0);
+        }
+    }
+}
+
+/// Re-registers the OCR capture hotkey on the tray window. Safe to call any
+/// time after the tray window exists; unconditionally called on settings save.
+fn reload_ocr_hooks() {
+    use rustytext_core::shortcut::{KeyboardShortcut, MOD_ALT as CORE_ALT, MOD_CONTROL as CORE_CTRL, MOD_META as CORE_META, MOD_SHIFT as CORE_SHIFT};
+
+    let (hwnd, raw, active) = with_state(|state| {
+        crate::ocr::set_engine(&state.config.settings.ocr_engine);
+        (
+            state.tray_hwnd,
+            state.config.settings.ocr_shortcut.clone(),
+            state.config.settings.enabled && crate::ocr::engine_exe().is_some(),
+        )
+    });
+    if hwnd == 0 {
+        return;
+    }
+    // SAFETY: hwnd is our tray window and the id is reserved for the OCR hook.
+    unsafe {
+        UnregisterHotKey(hwnd as HWND, OCR_HOTKEY_ID);
+    }
+    crate::ocr::set_fallback_hotkey(0, 0);
+    if !active {
+        return;
+    }
+    if raw.trim().is_empty() {
+        return;
+    }
+    let shortcut = match KeyboardShortcut::parse(&raw) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            log_event(&format!("ocr hotkey skipped reason=invalid_shortcut err={err}"));
+            return;
+        }
+    };
+    let Some(vk) = shortcut.vk() else {
+        log_event("ocr hotkey skipped reason=no_vk_mapping");
+        return;
+    };
+    // Core modifier bits (META=1 CTRL=2 ALT=4 SHIFT=8) differ from Win32.
+    let mut fs_modifiers = 0u32;
+    if shortcut.modifiers & CORE_META != 0 {
+        fs_modifiers |= MOD_WIN;
+    }
+    if shortcut.modifiers & CORE_CTRL != 0 {
+        fs_modifiers |= MOD_CONTROL;
+    }
+    if shortcut.modifiers & CORE_ALT != 0 {
+        fs_modifiers |= MOD_ALT;
+    }
+    if shortcut.modifiers & CORE_SHIFT != 0 {
+        fs_modifiers |= MOD_SHIFT;
+    }
+    if fs_modifiers == 0 {
+        // A bare key is only accepted for function keys F1–F24 (0x70–0x87);
+        // anything else would swallow normal typing.
+        if !(0x70..=0x87).contains(&vk) {
+            log_event("ocr hotkey skipped reason=bare_non_function_key");
+            return;
+        }
+    }
+    // SAFETY: hwnd is our tray window; conflicts simply return false.
+    let ok = unsafe { RegisterHotKey(hwnd as HWND, OCR_HOTKEY_ID, fs_modifiers, vk) } != 0;
+    if ok {
+        crate::ocr::set_fallback_hotkey(0, 0);
+    } else {
+        // Another process holds this global hotkey (common with bare F12).
+        // Fall back to the low-level keyboard hook to still honor the choice.
+        crate::ocr::set_fallback_hotkey(vk, u32::from(shortcut.modifiers));
+        log_event(&format!(
+            "ocr hotkey fallback enabled vk=0x{:02X} mods={}",
+            vk, shortcut.modifiers
+        ));
+    }
+    log_event(&format!("ocr hotkey register ok={}", ok as u8));
+}
+
 fn handle_command(command: u32) {
     match command {
         CMD_OPEN_SETTINGS => request_open_settings(),
         CMD_TOGGLE_ENABLED => toggle_enabled(),
         CMD_TOGGLE_FULLSCREEN_SAVING => toggle_fullscreen_saving(),
+        CMD_OCR_CAPTURE => crate::ocr::request_trigger(),
         CMD_EXIT => request_exit(),
         _ => {
             if let Some((_, mode, _)) = APPEARANCE_COMMANDS.iter().find(|entry| entry.0 == command)
@@ -1054,7 +1159,8 @@ fn show_tray_menu(hwnd: HWND) {
         item.checked = mode == appearance;
         item
     });
-    let items = [
+    let ocr_ready = crate::ocr::engine_exe().is_some();
+    let mut items = vec![
         Item::header(concat!("RustyText v", env!("CARGO_PKG_VERSION"))),
         Item::separator(),
         Item::command(CMD_OPEN_SETTINGS, "打开设置"),
@@ -1066,6 +1172,11 @@ fn show_tray_menu(hwnd: HWND) {
                 "启用划词"
             },
         ),
+    ];
+    if ocr_ready {
+        items.push(Item::command(CMD_OCR_CAPTURE, "截屏取字"));
+    }
+    items.extend([
         Item::command(
             CMD_TOGGLE_FULLSCREEN_SAVING,
             if fullscreen_saving {
@@ -1080,7 +1191,7 @@ fn show_tray_menu(hwnd: HWND) {
         appearance_items[2],
         Item::separator(),
         Item::command(CMD_EXIT, "退出"),
-    ];
+    ]);
     let selected = tray_menu::show(hwnd, &items, theme::native_is_dark());
     if selected != 0 {
         handle_command(selected);
@@ -1179,6 +1290,18 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
             });
+            0
+        }
+        WM_OCR_TRIGGER => {
+            crate::ocr::trigger();
+            0
+        }
+        WM_OCR_RELOAD_HOTKEY => {
+            reload_ocr_hooks();
+            0
+        }
+        WM_HOTKEY if wparam == OCR_HOTKEY_ID as usize => {
+            crate::ocr::trigger();
             0
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED if wparam == 0 => {
@@ -1815,6 +1938,29 @@ fn run_background(mode: RunMode, initial_link: Option<deeplink::DeepLink>) -> i3
     );
     with_state(|state| state.runtime = runtime);
 
+    // OCR delivery: recognized text goes straight into the read-only worker
+    // pipeline; the closure runs on the OCR session's short-lived UI thread.
+    let ocr_shared = with_state(|state| {
+        let shared = state.runtime.as_ref().map(|rt| Arc::clone(&rt.shared));
+        crate::ocr::set_tray_hwnd(state.tray_hwnd);
+        shared
+    });
+    if let Some(shared) = ocr_shared {
+        crate::ocr::set_delivery(Arc::new(move |delivery| {
+            shared.submit_ocr_selection(
+                worker::OcrSelectionRequest {
+                    session_id: delivery.session_id,
+                    text: delivery.text,
+                    bounds: delivery.bounds,
+                    trigger_pos: delivery.trigger_pos,
+                    source_app: delivery.source_app,
+                },
+                hooks::clock_now_ms(),
+            );
+        }));
+    }
+    reload_ocr_hooks();
+
     let (exit_after_ms, idle_ms) = match mode {
         RunMode::Background => (None, None),
         RunMode::OpenSettings => {
@@ -1929,6 +2075,8 @@ fn sample_toolbar_request() -> actions::ToolbarRequest {
         shortcut: "MouseClick+MouseMove".into(),
         selection: "RustyText toolbar smoke sample https://example.com".into(),
         bounds: None,
+        ocr_session: None,
+        write_back: true,
         trigger_pos: rustytext_core::gesture::Point::new((width / 2) as f64, (height / 3) as f64),
         source_window: None,
         source_app: None,

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/rustytext-core", "app/rustytext-native"]
+members = ["crates/rustytext-core", "crates/rustytext-ocr", "crates/rustytext-rapidocr", "app/rustytext-native"]
 resolver = "2"
 
 [workspace.package]

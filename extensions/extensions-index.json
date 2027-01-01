@@ -1,17 +1,29 @@
 {
-    "schemaVersion":  1,
-    "extensions":  [
-                       {
-                           "id":  "editor-jump",
-                           "name":  "跳到编辑器",
-                           "description":  "拖选文件位置后跳转到编辑器的指定行，点击跳转时按需定位来源项目。",
-                           "version":  "1.0.0",
-                           "packages":  {
-                                            "x64":  {
-                                                        "sha256":  "94846fa34b8546a69c24cbe7a57f113d51940bd128f14d575c28c2549947842f",
-                                                        "file":  "rustytext-editor-jump-1.0.0-windows-x64.rtxext"
-                                                    }
-                                        }
-                       }
-                   ]
+  "schemaVersion": 1,
+  "extensions": [
+    {
+      "id": "editor-jump",
+      "name": "跳到编辑器",
+      "description": "拖选文件位置后跳转到编辑器的指定行，点击跳转时按需定位来源项目。",
+      "version": "1.0.0",
+      "packages": {
+        "x64": {
+          "sha256": "94846fa34b8546a69c24cbe7a57f113d51940bd128f14d575c28c2549947842f",
+          "file": "rustytext-editor-jump-1.0.0-windows-x64.rtxext"
+        }
+      }
+    },
+    {
+      "id": "rapidocr",
+      "name": "RapidOCR 识别引擎",
+      "description": "基于 PP-OCRv4 ONNX 模型的离线中英文识别引擎，按需下载安装，可在设置页与 Windows 自带 OCR 间切换。",
+      "version": "1.0.0",
+      "packages": {
+        "x64": {
+          "file": "rustytext-rapidocr-1.0.0-windows-x64.rtxext",
+          "sha256": "c9ab8a6d9a1880eff2de0641d375fbdb61585797d61cf24df8d2cfbbe7346a3b"
+        }
+      }
+    }
+  ]
 }

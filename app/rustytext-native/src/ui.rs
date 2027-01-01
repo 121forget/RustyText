@@ -297,6 +297,12 @@ struct SettingsView {
     extension_details_open: bool,
     extension_busy: Option<&'static str>,
     extension_catalog: Option<Vec<crate::editor_jump::CatalogEntry>>,
+    ocr_catalog: Option<Vec<crate::ocr::CatalogEntry>>,
+    ocr_confirm_uninstall: bool,
+    rapidocr_catalog: Option<Vec<crate::ocr::rapid_package::CatalogEntry>>,
+    rapidocr_confirm_uninstall: bool,
+    /// Destination of the active shortcut capture (Home group vs OCR field).
+    capture_target: CaptureTarget,
     extension_confirm_uninstall: bool,
     third_party_details: Option<String>,
     third_party_remove: Option<String>,
@@ -676,6 +682,15 @@ impl ShortcutCapture {
     }
 }
 
+/// Where a freshly captured shortcut should be applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureTarget {
+    /// Register a new gesture/shortcut group on the Home tab.
+    ShortcutGroup,
+    /// Fill the OCR capture hotkey field on the Extensions tab.
+    OcrHotkey,
+}
+
 /// Which column of a rule row the inline picker is choosing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PickerKind {
@@ -773,6 +788,11 @@ impl SettingsView {
             extension_details_open: init.open_extensions,
             extension_busy: None,
             extension_catalog: None,
+            ocr_catalog: None,
+            ocr_confirm_uninstall: false,
+            rapidocr_catalog: None,
+            rapidocr_confirm_uninstall: false,
+            capture_target: CaptureTarget::ShortcutGroup,
             extension_confirm_uninstall: false,
             third_party_details: None,
             third_party_remove: None,
@@ -1429,7 +1449,8 @@ impl SettingsView {
 
     // -- custom shortcut recorder --------------------------------------------
 
-    fn start_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_capture(&mut self, target: CaptureTarget, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture_target = target;
         self.capture = Some(ShortcutCapture::new());
         let handle = self.capture_focus.clone();
         window.focus(&handle, cx);
@@ -1452,6 +1473,16 @@ impl SettingsView {
     /// Accepts a freshly recognized gesture/shortcut if it is not already
     /// registered, otherwise explains why it was rejected.
     fn accept_capture_shortcut(&mut self, shortcut: String, display: &str, cx: &mut Context<Self>) {
+        if self.capture_target == CaptureTarget::OcrHotkey {
+            // Mouse gestures are not valid OCR hotkeys.
+            self.set_capture_state(
+                None,
+                "截屏取字快捷键仅支持键盘按键（F1–F24 或修饰键+按键）".into(),
+                true,
+            );
+            cx.notify();
+            return;
+        }
         if self.draft.shortcuts.contains_key(&shortcut) {
             self.set_capture_state(
                 None,
@@ -1468,7 +1499,12 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn capture_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.capture.is_none() || event.is_held {
             return;
         }
@@ -1493,13 +1529,46 @@ impl SettingsView {
         ) {
             Ok(shortcut) => {
                 let display = rustytext_core::shortcut::format_shortcut(&shortcut);
-                self.accept_capture_shortcut(shortcut, &display, cx);
+                match self.capture_target {
+                    CaptureTarget::ShortcutGroup => {
+                        self.accept_capture_shortcut(shortcut, &display, cx);
+                    }
+                    CaptureTarget::OcrHotkey => {
+                        self.accept_ocr_hotkey(shortcut, &display, window, cx);
+                    }
+                }
             }
             Err(message) => {
                 self.set_capture_state(None, message, true);
                 cx.notify();
             }
         }
+    }
+
+    /// Applies a keyboard shortcut to the OCR hotkey field immediately and
+    /// closes the recorder. Takes effect after「保存并应用」.
+    fn accept_ocr_hotkey(
+        &mut self,
+        shortcut: String,
+        display: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.draft.shortcuts.contains_key(&shortcut) {
+            self.set_capture_state(
+                None,
+                format!("{display} 已被划词方案占用，请换一个快捷键"),
+                true,
+            );
+            cx.notify();
+            return;
+        }
+        self.capture = None;
+        self.set_draft_field("extensions.ocr_shortcut", shortcut, window, cx);
+        self.banner = Some(Banner::ok(format!(
+            "已识别 {display} 并填入截屏取字快捷键（尚未保存，点击「保存并应用」后生效）"
+        )));
+        cx.notify();
     }
 
     fn capture_mouse_down(
@@ -1638,8 +1707,8 @@ impl SettingsView {
         let pad = div()
             .id("shortcut-capture-pad")
             .track_focus(&handle)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                this.capture_key_down(event, cx);
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.capture_key_down(event, window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1794,6 +1863,10 @@ impl SettingsView {
         else {
             return;
         };
+        if self.capture_target == CaptureTarget::OcrHotkey {
+            self.accept_ocr_hotkey(shortcut.clone(), &shortcut, window, cx);
+            return;
+        }
         match add_shortcut(&mut self.draft, &shortcut) {
             Ok(canonical) => {
                 self.capture = None;
@@ -2630,6 +2703,532 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn read_ocr_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.extension_busy.is_some() {
+            return;
+        }
+        self.extension_busy = Some("正在读取 GitHub 扩展列表…");
+        self.extension_status = None;
+        let (send, receive) = tokio::sync::oneshot::channel();
+        if let Err(err) = std::thread::Builder::new()
+            .name("rustytext-ocr-catalog".into())
+            .spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|err| err.to_string())
+                    .and_then(|rt| rt.block_on(crate::ocr::read_catalog()));
+                let _ = send.send(result);
+            })
+        {
+            self.extension_busy = None;
+            self.extension_status = Some((format!("读取失败：{err}"), true));
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |view, cx| {
+            let result = receive
+                .await
+                .unwrap_or_else(|_| Err("读取意外中断。".into()));
+            let _ = view.update(cx, |this, cx| {
+                this.extension_busy = None;
+                match result {
+                    Ok(entries) => {
+                        this.ocr_catalog = Some(entries);
+                        this.extension_status = Some(("已读取截屏取字组件列表。".into(), false));
+                    }
+                    Err(err) => this.extension_status = Some((format!("读取失败：{err}"), true)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn install_ocr(&mut self, cx: &mut Context<Self>) {
+        self.extension_job(
+            "正在从 GitHub 下载并安装截屏取字组件…",
+            move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|err| err.to_string())?;
+                let entries = rt.block_on(crate::ocr::read_catalog())?;
+                let entry = entries
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "仓库暂无可用的截屏取字组件。".to_string())?;
+                rt.block_on(crate::ocr::download_and_install(entry))?;
+                crate::ocr::refresh_shortcut_registration();
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    fn toggle_ocr(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.extension_job(
+            "正在更新状态…",
+            move || {
+                crate::ocr::enable(enabled).map_err(|err| err.to_string())?;
+                crate::ocr::refresh_shortcut_registration();
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    fn uninstall_ocr(&mut self, cx: &mut Context<Self>) {
+        self.extension_job(
+            "正在卸载截屏取字组件…",
+            move || {
+                crate::ocr::uninstall().map_err(|err| err.to_string())?;
+                crate::ocr::refresh_shortcut_registration();
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    fn select_ocr_engine(
+        &mut self,
+        engine: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::ocr::set_engine(engine);
+        self.set_draft_field("extensions.ocr_engine", engine.to_string(), window, cx);
+        cx.notify();
+    }
+
+    fn read_rapidocr_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.extension_busy.is_some() {
+            return;
+        }
+        self.extension_busy = Some("正在读取 GitHub 扩展列表…");
+        self.extension_status = None;
+        let (send, receive) = tokio::sync::oneshot::channel();
+        if let Err(err) = std::thread::Builder::new()
+            .name("rustytext-rapidocr-catalog".into())
+            .spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|err| err.to_string())
+                    .and_then(|rt| rt.block_on(crate::ocr::rapid_package::read_catalog()));
+                let _ = send.send(result);
+            })
+        {
+            self.extension_busy = None;
+            self.extension_status = Some((format!("读取失败：{err}"), true));
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |view, cx| {
+            let result = receive
+                .await
+                .unwrap_or_else(|_| Err("读取意外中断。".into()));
+            let _ = view.update(cx, |this, cx| {
+                this.extension_busy = None;
+                match result {
+                    Ok(entries) => {
+                        this.rapidocr_catalog = Some(entries);
+                        this.extension_status = Some(("已读取 RapidOCR 组件列表。".into(), false));
+                    }
+                    Err(err) => this.extension_status = Some((format!("读取失败：{err}"), true)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn install_rapidocr(&mut self, cx: &mut Context<Self>) {
+        self.extension_job(
+            "正在从 GitHub 下载并安装 RapidOCR 引擎…",
+            move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|err| err.to_string())?;
+                let entries = rt.block_on(crate::ocr::rapid_package::read_catalog())?;
+                let entry = entries
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "仓库暂无可用的 RapidOCR 引擎包。".to_string())?;
+                rt.block_on(crate::ocr::rapid_package::download_and_install(entry))?;
+                let _ = crate::ocr::rapid_package::probe();
+                crate::ocr::set_engine("rapidocr");
+                crate::ocr::refresh_shortcut_registration();
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    fn toggle_rapidocr(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.extension_job(
+            "正在更新 RapidOCR 状态…",
+            move || {
+                crate::ocr::rapid_package::enable(enabled).map_err(|err| err.to_string())?;
+                crate::ocr::refresh_shortcut_registration();
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    fn uninstall_rapidocr(&mut self, cx: &mut Context<Self>) {
+        self.extension_job(
+            "正在卸载 RapidOCR 引擎…",
+            move || {
+                crate::ocr::rapid_package::uninstall().map_err(|err| err.to_string())?;
+                crate::ocr::set_engine("winrt");
+                crate::ocr::refresh_shortcut_registration();
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    /// OCR capture card on the extensions tab: install state, toggle,
+    /// uninstall and the global shortcut field.
+    fn ocr_extension_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = self.palette;
+        let busy = self.extension_busy.is_some();
+        let mut card = card(palette, Theme::global(cx)).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(section_title(palette, "截屏取字（OCR）"))
+                .child(self.hint("按住快捷键框选屏幕区域，识别结果以原位文字层呈现；可对选中的文字执行划词动作，全程只读、不会写回原窗口。")),
+        );
+        if let Some(info) = crate::ocr::installed() {
+            let state = if info.enabled { "已启用" } else { "已禁用" };
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette.muted))
+                            .child(format!("{state} · 组件版本 {}", info.version)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("toggle-ocr")
+                                    .label(if info.enabled { "禁用" } else { "启用" })
+                                    .when(info.enabled, |button| button.primary())
+                                    .when(!info.enabled, |button| button.outline())
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_ocr(!info.enabled, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("remove-ocr")
+                                    .ghost()
+                                    .label("卸载")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ocr_confirm_uninstall = true;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+            if self.ocr_confirm_uninstall {
+                card = card
+                    .child(self.hint("卸载仅移除截屏取字组件文件；设置中的快捷键配置会保留。"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new("confirm-ocr-removal")
+                                    .outline()
+                                    .label("确认卸载")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ocr_confirm_uninstall = false;
+                                        this.uninstall_ocr(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("cancel-ocr-removal")
+                                    .ghost()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ocr_confirm_uninstall = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+            }
+            let ocr_recording = self.capture_target == CaptureTarget::OcrHotkey
+                && self.capture.is_some();
+            card = card
+                .child(self.field_row("extensions.ocr_shortcut"))
+                .child(
+                    div().flex().items_center().gap_2().child(
+                        Button::new("record-ocr-hotkey")
+                            .outline()
+                            .label(if ocr_recording { "取消录入" } else { "录入快捷键" })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.capture_target == CaptureTarget::OcrHotkey
+                                    && this.capture.is_some()
+                                {
+                                    this.cancel_capture(cx);
+                                } else {
+                                    this.start_capture(CaptureTarget::OcrHotkey, window, cx);
+                                }
+                            })),
+                    ),
+                )
+                .child(self.hint("点击「录入快捷键」后直接按键：支持 F1–F24 单键，或 Ctrl / Alt / Shift / Win + 任意键；Esc 取消录入。留空则不注册快捷键，仍可通过托盘菜单「截屏取字」使用。"));
+            if ocr_recording {
+                if let Some(panel) = self.capture_panel(cx) {
+                    card = card.child(panel);
+                }
+            }
+        } else {
+            card = card
+                .child(self.hint("组件使用 Windows 系统自带 OCR（Windows.Media.Ocr）识别文字，安装包从 GitHub 下载并校验 sha256。"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(palette.muted))
+                                .child(match &self.ocr_catalog {
+                                    Some(entries) => format!(
+                                        "仓库组件版本 {}",
+                                        entries
+                                            .first()
+                                            .map(|e| e.version.as_str())
+                                            .unwrap_or("未知")
+                                    ),
+                                    None => "尚未读取仓库列表".to_string(),
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("read-ocr-catalog")
+                                        .outline()
+                                        .label(if self.ocr_catalog.is_none() {
+                                            "读取列表"
+                                        } else {
+                                            "刷新列表"
+                                        })
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.read_ocr_catalog(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("install-ocr")
+                                        .primary()
+                                        .label("下载并安装")
+                                        .disabled(busy || self.ocr_catalog.is_none())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.install_ocr(cx);
+                                        })),
+                                ),
+                        ),
+                );
+        }
+        card.into_any_element()
+    }
+
+    /// Optional RapidOCR engine card: engine switch and one-click download.
+    fn rapidocr_engine_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = self.palette;
+        let busy = self.extension_busy.is_some();
+        let active = crate::ocr::engine();
+        let rapid = crate::ocr::rapid_package::installed();
+        let mut card = card(palette, Theme::global(cx)).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(section_title(palette, "识别引擎（可选）"))
+                .child(self.hint("RapidOCR 基于 PP-OCRv4 ONNX 模型，本地离线识别中英混排文字；与 Windows 自带 OCR 可随时切换，按需下载安装。")),
+        );
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("engine-winrt")
+                        .label("Windows 自带 OCR")
+                        .when(active == crate::ocr::Engine::Winrt, |button| button.primary())
+                        .when(active != crate::ocr::Engine::Winrt, |button| button.outline())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.select_ocr_engine("winrt", window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("engine-rapidocr")
+                        .label("RapidOCR")
+                        .when(active == crate::ocr::Engine::RapidOcr, |button| button.primary())
+                        .when(active != crate::ocr::Engine::RapidOcr, |button| button.outline())
+                        .disabled(busy || rapid.as_ref().is_none_or(|info| !info.enabled))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.select_ocr_engine("rapidocr", window, cx);
+                        })),
+                ),
+        );
+        if let Some(info) = rapid {
+            let state = if info.enabled { "已启用" } else { "已禁用" };
+            card = card
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(palette.muted))
+                                .child(format!("{state} · 引擎版本 {}", info.version)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .child(
+                                    Button::new("toggle-rapidocr")
+                                        .label(if info.enabled { "禁用" } else { "启用" })
+                                        .disabled(busy)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_rapidocr(!info.enabled, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("remove-rapidocr")
+                                        .ghost()
+                                        .label("卸载")
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.rapidocr_confirm_uninstall = true;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                );
+            if self.rapidocr_confirm_uninstall {
+                card = card
+                    .child(self.hint("卸载仅移除 RapidOCR 引擎与模型文件；偏好设置会回退到 Windows 自带 OCR。"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new("confirm-rapidocr-removal")
+                                    .outline()
+                                    .label("确认卸载")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.rapidocr_confirm_uninstall = false;
+                                        this.uninstall_rapidocr(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("cancel-rapidocr-removal")
+                                    .ghost()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.rapidocr_confirm_uninstall = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+            }
+        } else {
+            card = card
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(palette.muted))
+                                .child(match &self.rapidocr_catalog {
+                                    Some(entries) => format!(
+                                        "仓库引擎版本 {}",
+                                        entries
+                                            .first()
+                                            .map(|e| e.version.as_str())
+                                            .unwrap_or("未知")
+                                    ),
+                                    None => "尚未读取仓库列表".to_string(),
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("read-rapidocr-catalog")
+                                        .outline()
+                                        .label(if self.rapidocr_catalog.is_none() {
+                                            "读取列表"
+                                        } else {
+                                            "刷新列表"
+                                        })
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.read_rapidocr_catalog(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("install-rapidocr")
+                                        .primary()
+                                        .label("下载并安装 RapidOCR")
+                                        .disabled(busy || self.rapidocr_catalog.is_none())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.set_draft_field(
+                                                "extensions.ocr_engine",
+                                                "rapidocr".to_string(),
+                                                window,
+                                                cx,
+                                            );
+                                            this.install_rapidocr(cx);
+                                        })),
+                                ),
+                        ),
+                );
+        }
+        card.into_any_element()
+    }
+
     fn read_extension_catalog(&mut self, cx: &mut Context<Self>) {
         if self.extension_busy.is_some() {
             return;
@@ -3172,6 +3771,8 @@ impl SettingsView {
                 )
             })
             .child(content)
+            .child(self.ocr_extension_card(cx))
+            .child(self.rapidocr_engine_card(cx))
             .child(advanced)
             .into_any_element()
     }
@@ -4141,7 +4742,7 @@ impl SettingsView {
                 if this.capture.is_some() {
                     this.cancel_capture(cx);
                 } else {
-                    this.start_capture(window, cx);
+                    this.start_capture(CaptureTarget::ShortcutGroup, window, cx);
                 }
             }),
         ));
@@ -4185,8 +4786,10 @@ impl SettingsView {
             ))
             .child(schemes);
 
-        if let Some(panel) = self.capture_panel(cx) {
-            register = register.child(panel);
+        if self.capture_target == CaptureTarget::ShortcutGroup {
+            if let Some(panel) = self.capture_panel(cx) {
+                register = register.child(panel);
+            }
         }
 
         let mut root = div().flex().flex_col().gap_4().child(register);

@@ -58,6 +58,7 @@ impl SelectionBounds {
 pub enum SelectionSource {
     Uia,
     ClipboardFallback,
+    Ocr,
 }
 
 impl SelectionSource {
@@ -65,6 +66,7 @@ impl SelectionSource {
         match self {
             Self::Uia => "uia",
             Self::ClipboardFallback => "clipboard",
+            Self::Ocr => "ocr",
         }
     }
 }

@@ -666,6 +666,13 @@ pub struct Settings {
     /// Keep the optional editor-jump matcher in the drag toolbar.
     #[serde(default = "default_true")]
     pub editor_jump_toolbar_auto_add: bool,
+    /// Global shortcut for the optional screenshot OCR extension. Empty means
+    /// no shortcut is registered; the tray entry remains available.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ocr_shortcut: String,
+    /// Preferred OCR engine: `winrt` (default) or `rapidocr` when installed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ocr_engine: String,
 }
 
 fn default_true() -> bool {
@@ -795,6 +802,8 @@ impl Default for Settings {
             editor_code_path: String::new(),
             editor_auto_select: None,
             editor_jump_toolbar_auto_add: true,
+            ocr_shortcut: String::new(),
+            ocr_engine: String::new(),
         }
     }
 }

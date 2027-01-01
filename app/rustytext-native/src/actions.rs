@@ -21,7 +21,7 @@ use rustytext_core::matcher::{MatcherSupport, StaticSupport};
 use rustytext_core::model::{ActionType, ConfigFile, Entry, Prompt, Rule, TranslationPrompt};
 use rustytext_core::script::{ScriptError, ScriptInput, ScriptLanguage};
 use rustytext_core::toolbar::{
-    plan_delivery_with_extra, toolbar_label, DeliveryPlan, ToolbarEntry,
+    plan_delivery_with_policy, toolbar_label, DeliveryPlan, ToolbarEntry,
 };
 
 use crate::ai::{AiEngine, AiStartError};
@@ -29,7 +29,11 @@ use crate::config_cell::ConfigCell;
 use crate::history::HistoryHandle;
 use crate::platform::{self, SelectionBounds};
 use crate::script::ScriptRunner;
-use crate::worker::{CaptureFailure, DeliveredSelection, DeliverySink, LongPressRequest};
+use crate::worker::{
+    CaptureFailure, DeliveredSelection, DeliverySink, LongPressRequest,
+};
+#[cfg(test)]
+use crate::worker::DeliveryPolicy;
 
 /// Latest-only mailbox between the worker and the UI thread.
 #[derive(Default)]
@@ -71,6 +75,11 @@ pub struct ToolbarRequest {
     /// Matching actions beyond `toolbarActionCount`, listed in the toolbar's
     /// "more" popup.
     pub overflow: Vec<ToolbarEntry>,
+    /// False for OCR text-layer selections: replace/paste output degrades to
+    /// "copy + notice" and result popups hide their insert action.
+    pub write_back: bool,
+    /// Owning OCR session; the UI drops the request when that session closed.
+    pub ocr_session: Option<u64>,
 }
 
 /// Platform side effects used by action execution (injectable for tests).
@@ -1051,18 +1060,17 @@ impl DeliverySink for ActionSink {
         // One snapshot per delivery: a save that lands mid-delivery never
         // mixes old and new rules.
         let config = self.config.load();
-        let extra = config
-            .settings
-            .editor_jump_toolbar_auto_add
+        let extra = (config.settings.editor_jump_toolbar_auto_add && !result.is_ocr())
             .then(|| crate::editor_jump::entry(&config, &result.shortcut, &result.text))
             .flatten();
-        match plan_delivery_with_extra(
+        match plan_delivery_with_policy(
             &config,
             &result.shortcut,
             &result.text,
             &app_id,
             self.support.as_ref(),
             extra,
+            !result.policy.allow_quiet,
         ) {
             DeliveryPlan::Skip(reason) => {
                 self.stats.plan_skipped.fetch_add(1, Ordering::Relaxed);
@@ -1097,7 +1105,7 @@ impl DeliverySink for ActionSink {
                 ) {
                     Ok(report) => {
                         self.stats.actions_ok.fetch_add(1, Ordering::Relaxed);
-                        if report.replace_text.is_some() {
+                        if report.replace_text.is_some() && result.policy.write_back {
                             if let Err(code) =
                                 crate::platform::paste_into_window(result.source_window)
                             {
@@ -1118,6 +1126,8 @@ impl DeliverySink for ActionSink {
                                 source_app: result.source_app,
                                 entries: Vec::new(),
                                 overflow: Vec::new(),
+                                write_back: result.policy.write_back,
+                                ocr_session: result.ocr_session,
                             });
                             (self.notify)();
                         } else if let Some(text) = report.popup_text {
@@ -1133,6 +1143,8 @@ impl DeliverySink for ActionSink {
                                 source_app: result.source_app,
                                 entries: Vec::new(),
                                 overflow: Vec::new(),
+                                write_back: result.policy.write_back,
+                                ocr_session: result.ocr_session,
                             });
                             (self.notify)();
                         }
@@ -1170,6 +1182,8 @@ impl DeliverySink for ActionSink {
                     source_app: result.source_app,
                     entries,
                     overflow,
+                    write_back: result.policy.write_back,
+                    ocr_session: result.ocr_session,
                 });
                 self.stats.toolbar_requests.fetch_add(1, Ordering::Relaxed);
                 (self.notify)();
@@ -1221,6 +1235,8 @@ impl DeliverySink for ActionSink {
             source_app: request.source_app,
             entries: vec![entry],
             overflow: Vec::new(),
+            write_back: true,
+            ocr_session: None,
         });
         self.stats.toolbar_requests.fetch_add(1, Ordering::Relaxed);
         (self.notify)();
@@ -1453,6 +1469,8 @@ mod tests {
             source_app: Some("C:\\Apps\\Note.exe".into()),
             elapsed_ms: 3,
             total_ms: 5,
+            policy: DeliveryPolicy::default(),
+            ocr_session: None,
         }
     }
 

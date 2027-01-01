@@ -163,6 +163,22 @@ pub fn field_specs(config: &ConfigFile) -> Vec<FieldSpec> {
     );
     push(
         &mut out,
+        "extensions.ocr_shortcut",
+        config.settings.ocr_shortcut.clone(),
+        false,
+        "F5 或 Control+Shift+KeyO；留空不注册",
+        None,
+    );
+    push(
+        &mut out,
+        "extensions.ocr_engine",
+        config.settings.ocr_engine.clone(),
+        false,
+        "winrt / rapidocr（默认 winrt）",
+        None,
+    );
+    push(
+        &mut out,
         "toolbar.action_count",
         config.settings.toolbar_action_count.to_string(),
         false,
@@ -635,6 +651,42 @@ pub fn apply_field(config: &mut ConfigFile, key: &str, value: &str) -> Result<()
             };
             Ok(())
         }
+        "extensions.ocr_shortcut" => {
+            let trimmed = value.trim().to_string();
+            if !trimmed.is_empty() {
+                match rustytext_core::shortcut::KeyboardShortcut::parse(&trimmed) {
+                    Ok(parsed) => {
+                        let is_function_key = parsed
+                            .key
+                            .strip_prefix('F')
+                            .and_then(|rest| rest.parse::<u32>().ok())
+                            .is_some_and(|n| (1..=24).contains(&n));
+                        if parsed.modifiers == 0 && !is_function_key {
+                            return Err(
+                                "截屏取字快捷键：单独按键仅支持 F1–F24，其他按键需搭配 Ctrl / Alt / Shift / Win"
+                                    .into(),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        return Err(format!("截屏取字快捷键无效：{err}；可用「录入快捷键」直接按键"));
+                    }
+                }
+            }
+            config.settings.ocr_shortcut = trimmed;
+            Ok(())
+        }
+        "extensions.ocr_engine" => {
+            let engine = value.trim().to_ascii_lowercase();
+            match engine.as_str() {
+                "" | "winrt" | "rapidocr" => {
+                    config.settings.ocr_engine = engine;
+                    crate::ocr::set_engine(&config.settings.ocr_engine);
+                    Ok(())
+                }
+                _ => Err("OCR 引擎只能是 winrt 或 rapidocr".into()),
+            }
+        }
         "toolbar.action_count" => {
             config.settings.toolbar_action_count = parse_i64(value, "工具栏动作数")?;
             Ok(())
@@ -899,6 +951,8 @@ pub fn field_label(key: &str) -> &'static str {
         "general.editor_project_path" => "跳到编辑器：项目目录",
         "general.editor_code_path" => "跳到编辑器：目标程序",
         "extensions.editor_jump_toolbar_auto_add" => "拖拽工具栏自动追加跳转按钮",
+        "extensions.ocr_shortcut" => "截屏取字：全局快捷键",
+        "extensions.ocr_engine" => "截屏取字：识别引擎",
         "toolbar.action_count" => "工具栏最多显示动作数",
         "toolbar.offset_x" => "X 偏移",
         "toolbar.offset_y" => "Y 偏移",
